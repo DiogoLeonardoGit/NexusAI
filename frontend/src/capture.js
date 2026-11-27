@@ -81,8 +81,9 @@ function automaticDisplayMedia() {
   });
 }
 
-export async function startCapture(onError, microphoneDeviceId = "", automatic = false) {
-  const session = await api("/sessions/", {
+export async function startCapture(onError, microphoneDeviceId = "", automatic = false, preparedSessionId = null) {
+  // Acquire media before transitioning a prepared meeting, so cancelled prompts preserve it.
+  let session = preparedSessionId ? null : await api("/sessions/", {
     method: "POST",
     body: JSON.stringify({ title: `Sessão ${new Date().toLocaleString()}`, started_at: new Date().toISOString() }),
   });
@@ -100,6 +101,7 @@ export async function startCapture(onError, microphoneDeviceId = "", automatic =
     display = await (automatic ? automaticDisplayMedia() : navigator.mediaDevices.getDisplayMedia({ video: true, audio: true }));
     const systemTracks = display.getAudioTracks();
     if (!systemTracks.length) throw new Error("O Windows não disponibilizou áudio do sistema para esta captura.");
+    if (preparedSessionId) session = await api(`/sessions/${preparedSessionId}/start/`, { method: "POST" });
     const systemAudio = new MediaStream(systemTracks);
     display.getVideoTracks().forEach((track) => track.stop());
     const pendingUploads = [];
@@ -127,7 +129,7 @@ export async function startCapture(onError, microphoneDeviceId = "", automatic =
   } catch (error) {
     microphone?.getTracks().forEach((track) => track.stop());
     display?.getTracks().forEach((track) => track.stop());
-    await api(`/sessions/${session.id}/complete/`, { method: "POST" }).catch(onError);
+    if (session) await api(`/sessions/${session.id}/complete/`, { method: "POST" }).catch(onError);
     throw error;
   }
 }

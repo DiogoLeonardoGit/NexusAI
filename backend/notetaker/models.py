@@ -30,6 +30,7 @@ class CaptureSession(models.Model):
         ENGLISH = "en", "English"
 
     class Status(models.TextChoices):
+        SCHEDULED = "scheduled", "Agendada"
         ACTIVE = "active", "Active"
         PAUSED = "paused", "Paused"
         COMPLETE = "complete", "Complete"
@@ -44,6 +45,28 @@ class CaptureSession(models.Model):
 
     class Meta:
         ordering = ["-started_at"]
+
+
+class OutlookEvent(models.Model):
+    """Cache one Outlook occurrence, preserving its notes when it changes or disappears."""
+
+    account_id = models.CharField(max_length=255)
+    remote_id = models.CharField(max_length=1024)
+    title = models.CharField(max_length=240)
+    starts_at = models.DateTimeField()
+    ends_at = models.DateTimeField()
+    all_day = models.BooleanField(default=False)
+    cancelled = models.BooleanField(default=False)
+    session = models.OneToOneField(
+        CaptureSession, null=True, blank=True, on_delete=models.SET_NULL, related_name="outlook_event"
+    )
+    before_notified_at = models.DateTimeField(null=True, blank=True)
+    start_notified_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["starts_at", "id"]
+        constraints = [models.UniqueConstraint(fields=["account_id", "remote_id"], name="unique_outlook_occurrence")]
+        indexes = [models.Index(fields=["account_id", "starts_at"])]
 
 
 class Speaker(models.Model):

@@ -3,6 +3,7 @@ const { randomBytes, createHash } = require("crypto");
 const { spawn } = require("child_process");
 const path = require("path");
 const { MeetingDetector } = require("./meeting-detector.cjs");
+const { setupOutlook } = require("./outlook.cjs");
 
 const isDev = !app.isPackaged;
 // Keep development shortcuts and taskbar grouping separate from the installed app.
@@ -347,6 +348,18 @@ app.whenReady().then(() => {
   startBackend();
   createWindow();
   createTray();
+  setupOutlook({ app, ipcMain, safeStorage, shell, Notification, getWindow: () => mainWindow,
+    localApi: async (route, method = "GET", body) => {
+      const response = await fetch(apiBase + route, {
+        method, signal: AbortSignal.timeout(30000),
+        headers: { "X-Local-Token": apiToken, "Content-Type": "application/json" },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(typeof result === "string" ? result : result.detail || (Array.isArray(result) ? result.join(" ") : "Não foi possível atualizar a integração Outlook no serviço local."));
+      return result;
+    },
+  });
 });
 
 ipcMain.handle("config:get", () => ({ apiBase, apiToken }));

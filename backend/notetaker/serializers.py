@@ -12,6 +12,7 @@ from .models import (
     AudioChunk,
     CaptureSession,
     Note,
+    OutlookEvent,
     Project,
     Tag,
     GitLabTask,
@@ -288,6 +289,15 @@ class CaptureSessionDetailSerializer(CaptureSessionSerializer):
 
     class Meta(CaptureSessionSerializer.Meta):
         fields = "__all__"
+
+
+class OutlookEventSerializer(serializers.ModelSerializer):
+    """Expose local event identities without any Microsoft credential."""
+
+    class Meta:
+        model = OutlookEvent
+        fields = ("id", "title", "starts_at", "ends_at", "all_day", "cancelled", "session", "before_notified_at", "start_notified_at")
+        read_only_fields = fields
 
 
 class NoteSerializer(serializers.ModelSerializer):

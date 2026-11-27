@@ -17,9 +17,12 @@ router.register("jobs", views.ProcessingJobViewSet)
 router.register("reminders", views.ReminderViewSet)
 router.register("speakers", views.SpeakerViewSet)
 router.register("settings", views.AppSettingViewSet)
+router.register("outlook/events", views.OutlookEventViewSet, basename="outlook-event")
 router.register("active-listening-logs", views.ActiveListeningLogViewSet, basename="active-listening-log")
 
 urlpatterns = [
+    path("outlook/", views.outlook_settings),
+    path("outlook/sync/", views.outlook_snapshot),
     path("gitlab/", views.gitlab_settings),
     path("gitlab/check/", views.gitlab_connection_check),
     path("gitlab/labels/", views.gitlab_labels),

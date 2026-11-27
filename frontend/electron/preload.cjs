@@ -2,6 +2,12 @@ const { contextBridge, ipcRenderer } = require("electron");
 
 
 contextBridge.exposeInMainWorld("notetaker", {
+  outlookStatus: () => ipcRenderer.invoke("outlook:status"),
+  configureOutlook: (value) => ipcRenderer.invoke("outlook:configure", value),
+  connectOutlook: () => ipcRenderer.invoke("outlook:connect"),
+  cancelOutlookLogin: () => ipcRenderer.invoke("outlook:cancel"),
+  disconnectOutlook: () => ipcRenderer.invoke("outlook:disconnect"),
+  syncOutlook: (range) => ipcRenderer.invoke("outlook:sync", range),
   setMeetingDetection: (enabled) => ipcRenderer.invoke("meeting:detection:set", enabled),
   activateMeetingCapture: () => ipcRenderer.invoke("meeting:capture:activate"),
   onMeetingDetection: (callback) => {

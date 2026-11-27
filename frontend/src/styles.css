@@ -598,7 +598,7 @@ button.search-result:hover { border-color: var(--nexus-blue); }
 .sync-conflict { padding: 12px; border: 1px solid #d9bd7f; border-radius: 8px; margin: 8px 0; }
 .sync-conflict button { margin: 4px; }
 /* Integration settings use the application's controls and a compact information hierarchy. */
-.gitlab-settings { margin-top: 20px; padding: 26px; }
+.gitlab-settings, .outlook-settings { margin-top: 20px; padding: 26px; }
 .gitlab-settings-heading { display: flex; align-items: center; justify-content: space-between; gap: 20px; }
 .gitlab-settings-brand { display: flex; align-items: center; gap: 13px; min-width: 0; }
 .gitlab-brand-icon { display: grid; place-items: center; flex: 0 0 46px; height: 46px; border: 1px solid #fca32626; border-radius: 13px; background: #fc6d260d; }
@@ -646,8 +646,8 @@ button.search-result:hover { border-color: var(--nexus-blue); }
 .gitlab-configuration details { display: grid; gap: 12px; }
 .gitlab-configuration details label { margin-top: 12px; }
 .gitlab-configuration summary { cursor: pointer; color: #aab6c6; font-size: 13px; }
-.gitlab-configuration label, .gitlab-credentials > label { display: grid; gap: 8px; min-width: 0; color: #c3cddb; font-size: 12px; }
-.gitlab-configuration :is(input:not([type="checkbox"]), textarea), .gitlab-credentials input { box-sizing: border-box; width: 100%; min-width: 0; padding: var(--field-padding); border: 1px solid #3b485a; border-radius: 8px; color: #e8edf4; background: #151d28; font: inherit; }
+.gitlab-configuration label, .gitlab-credentials > label, .outlook-settings label { display: grid; gap: 8px; min-width: 0; color: #c3cddb; font-size: 12px; }
+.gitlab-configuration :is(input:not([type="checkbox"]), textarea), .gitlab-credentials input, .outlook-settings input { box-sizing: border-box; width: 100%; min-width: 0; padding: var(--field-padding); border: 1px solid #3b485a; border-radius: 8px; color: #e8edf4; background: #151d28; font: inherit; }
 .gitlab-configuration textarea { resize: vertical; }
 .gitlab-configuration button { justify-self: start; }
 .gitlab-credentials-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
@@ -660,11 +660,11 @@ button.search-result:hover { border-color: var(--nexus-blue); }
 .gitlab-token-form label { display: grid; gap: 8px; flex: 1 1 320px; min-width: 0; color: #c3cddb; font-size: 12px; }
 .gitlab-token-form input { box-sizing: border-box; width: 100%; min-width: 0; height: var(--field-height); padding: var(--field-padding); border: 1px solid #3b485a; border-radius: 8px; color: #e8edf4; background: #151d28; font-family: inherit; }
 .gitlab-token-form input::placeholder { color: #718095; }
-.gitlab-settings button { min-height: 42px; font-family: inherit; font-size: 12px; }
-.gitlab-settings button:disabled { color: #728094; border-color: #303949; background: #1b2532; opacity: 1; cursor: not-allowed; }
-.gitlab-settings[aria-busy="true"] button:disabled { cursor: wait; }
-.gitlab-settings :is(input, button):focus-visible { outline: 2px solid var(--nexus-cyan); outline-offset: 3px; }
-.gitlab-settings button:not(:disabled):hover { filter: brightness(1.12); }
+.gitlab-settings button, .outlook-settings button { min-height: 42px; font-family: inherit; font-size: 12px; }
+.gitlab-settings button:disabled, .outlook-settings button:disabled { color: #728094; border-color: #303949; background: #1b2532; opacity: 1; cursor: not-allowed; }
+.gitlab-settings[aria-busy="true"] button:disabled, .outlook-settings[aria-busy="true"] button:disabled { cursor: wait; }
+.gitlab-settings :is(input, button):focus-visible, .outlook-settings :is(input, button, summary):focus-visible { outline: 2px solid var(--nexus-cyan); outline-offset: 3px; }
+.gitlab-settings button:not(:disabled):hover, .outlook-settings button:not(:disabled):hover { filter: brightness(1.12); }
 .gitlab-settings-footer { display: flex; align-items: center; justify-content: space-between; gap: 24px; margin-top: 24px; padding-top: 20px; border-top: 1px solid #2b3543; }
 .gitlab-sync-explanation { max-width: 560px; }
 .gitlab-sync-explanation > strong { color: #c3cddb; font-size: 12px; font-weight: 600; }
@@ -700,7 +700,7 @@ button.search-result:hover { border-color: var(--nexus-blue); }
   .gitlab-connection-details > div:first-child { grid-column: 1 / -1; }
 }
 @media (max-width: 700px) {
-  .gitlab-settings { padding: 18px; }
+  .gitlab-settings, .outlook-settings { padding: 18px; }
   .gitlab-connection-details { grid-template-columns: minmax(0, 1fr); gap: 18px; }
   .gitlab-sync-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .gitlab-credentials { padding: 16px 0; }
@@ -808,3 +808,36 @@ button.search-result:hover { border-color: var(--nexus-blue); }
 .markdown-body li p { margin-bottom: .25em; }
 .markdown-body .markdown-check-item, .gitlab-comment-history .markdown-body .markdown-check-item { list-style: none; }
 .markdown-body .markdown-check-item > input { float: left; width: 14px; height: 14px; min-height: 0; margin: .25em 7px 0 -21px; padding: 0; accent-color: var(--nexus-cyan); opacity: 1; }
+.outlook-calendar { margin-bottom: 24px; }
+.outlook-calendar-heading, .outlook-calendar-navigation { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.outlook-calendar-heading { justify-content: space-between; }
+.outlook-calendar-navigation { margin: 16px 0; }
+.outlook-calendar-navigation strong { min-width: 170px; text-align: center; text-transform: capitalize; }
+.outlook-calendar-layout { display: grid; grid-template-columns: minmax(360px, 1fr) minmax(240px, .8fr); gap: 24px; }
+.outlook-calendar-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 4px; align-content: start; }
+.outlook-weekday { text-align: center; padding: 6px 0; font-size: .85rem; opacity: .7; }
+.outlook-calendar-grid button { display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 62px; padding: 5px 2px; gap: 3px; }
+.outlook-calendar-grid button small { font-size: .65rem; }
+.outlook-calendar-grid .outside-month { opacity: .45; }
+.outlook-calendar-grid .selected { outline: 2px solid #7ca8ff; outline-offset: -2px; background: #203653; }
+.outlook-calendar-grid [aria-current="date"] span { font-weight: 800; text-decoration: underline; text-underline-offset: 4px; }
+.outlook-agenda { min-width: 0; }
+.outlook-agenda h3 { margin-top: 0; }
+.outlook-event { padding: 12px 0; border-bottom: 1px solid #30363d; overflow-wrap: anywhere; }
+.outlook-event.cancelled > strong { text-decoration: line-through; opacity: .65; }
+.outlook-calendar-hint { font-size: .85rem; opacity: .7; }
+/* Match the existing GitLab fields and keep integration cards evenly spaced. */
+.outlook-settings h3 { margin: 0 0 12px; font-size: 21px; letter-spacing: -.02em; }
+.outlook-settings p { margin: 8px 0; line-height: 1.6; overflow-wrap: anywhere; }
+.outlook-settings form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; max-width: 860px; margin: 24px 0 0; }
+.outlook-settings form > :is(p, button) { grid-column: 1 / -1; }
+.outlook-settings form > p { margin: 0; font-size: 12px; }
+.outlook-settings form > button { justify-self: start; }
+.outlook-settings input::placeholder { color: #718095; }
+.outlook-settings .form-actions { flex-wrap: wrap; align-items: center; }
+.outlook-settings details { margin-top: 24px; padding-top: 20px; border-top: 1px solid #2b3543; }
+.outlook-settings summary { width: fit-content; cursor: pointer; color: #c3cddb; font-size: 13px; }
+.outlook-settings details p { max-width: 860px; font-size: 12px; }
+.outlook-settings code { overflow-wrap: anywhere; }
+@media (max-width: 1000px) { .outlook-settings form { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 1000px) { .outlook-calendar-layout { grid-template-columns: 1fr; } }

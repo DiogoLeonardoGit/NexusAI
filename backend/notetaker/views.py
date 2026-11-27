@@ -22,6 +22,7 @@ from .models import (
     AudioChunk,
     CaptureSession,
     Note,
+    OutlookEvent,
     Project,
     Tag,
     GitLabConnection,
@@ -41,6 +42,7 @@ from .serializers import (
     CaptureSessionDetailSerializer,
     CaptureSessionSerializer,
     NoteSerializer,
+    OutlookEventSerializer,
     ProjectSerializer,
     TagSerializer,
     ProcessingJobSerializer,
@@ -58,6 +60,7 @@ from .services.pipeline import finalize_session_language
 from .services.retention import delete_audio_file
 from .services.audio_editing import audio_path, require_idle, trim_session, verify_transcriptions
 from .services.search import retrieve, search_filters
+from .services import outlook_sync
 
 
 def _summary_pending_actions(summary):
@@ -365,6 +368,21 @@ def active_listening(request):
 
 class CaptureSessionViewSet(viewsets.ModelViewSet):
     queryset = CaptureSession.objects.all()
+
+    @action(detail=True, methods=["post"])
+    def start(self, request, pk=None):
+        """Start an existing prepared meeting without replacing its notes or title."""
+        with transaction.atomic():
+            meeting = self.get_object()
+            if hasattr(meeting, "outlook_event") and meeting.outlook_event.cancelled:
+                raise ValidationError("A reunião foi cancelada no Outlook.")
+            updated = CaptureSession.objects.filter(pk=meeting.pk, status=CaptureSession.Status.SCHEDULED).update(
+                status=CaptureSession.Status.ACTIVE, started_at=timezone.now(), ended_at=None,
+            )
+            if not updated:
+                raise ValidationError("Esta reunião já foi iniciada.")
+            meeting.refresh_from_db()
+        return Response(CaptureSessionSerializer(meeting).data)
 
     @action(detail=True, methods=["get"])
     def audio_chunks(self, request, pk=None):
@@ -1158,6 +1176,81 @@ class ReminderViewSet(viewsets.ModelViewSet):
         reminder.remind_at = timezone.now() + timedelta(minutes=minutes)
         reminder.save(update_fields=["status", "remind_at"])
         return Response(self.get_serializer(reminder).data)
+
+
+@api_view(["GET", "PATCH"])
+def outlook_settings(request):
+    """Expose connection metadata; OAuth tokens are confined to Electron safeStorage."""
+    outlook_sync.require_schema()
+    config = outlook_sync.save_configuration(request.data) if request.method == "PATCH" else outlook_sync.configuration()
+    return Response(config)
+
+
+@api_view(["POST"])
+def outlook_snapshot(request):
+    return Response(outlook_sync.sync_events(request.data))
+
+
+class OutlookEventViewSet(viewsets.ReadOnlyModelViewSet):
+    """Browse the offline calendar, prepare notes, and claim durable reminder deliveries."""
+
+    serializer_class = OutlookEventSerializer
+
+    def get_queryset(self):
+        outlook_sync.require_schema()
+        config = outlook_sync.configuration()
+        queryset = OutlookEvent.objects.filter(account_id=config.get("account_id", ""))
+        if self.action == "list":
+            start, end = outlook_sync.date_range(self.request.query_params)
+            queryset = queryset.filter(starts_at__lt=end, ends_at__gt=start)
+        return queryset
+
+    @action(detail=True, methods=["post"])
+    def prepare(self, request, pk=None):
+        event = self.get_object()
+        meeting = outlook_sync.prepare_meeting(event.pk)
+        return Response(CaptureSessionSerializer(meeting).data)
+
+    @action(detail=False, methods=["get"])
+    def due(self, request):
+        outlook_sync.require_schema()
+        now = timezone.now()
+        return Response([
+            {**OutlookEventSerializer(event).data, "stage": "before" if event.starts_at > now else "start"}
+            for event in outlook_sync.due_events()
+        ])
+
+    @action(detail=True, methods=["post"])
+    def notified(self, request, pk=None):
+        """Claim one alert atomically, rejecting stale schedules and duplicate deliveries."""
+        event = self.get_object()
+        stage = request.data.get("stage")
+        if stage not in ("before", "start"):
+            raise ValidationError("Aviso inválido.")
+        starts_at = outlook_sync.aware_datetime(request.data.get("starts_at"))
+        field = f"{stage}_notified_at"
+        now = timezone.now()
+        candidates = outlook_sync.due_events().filter(pk=event.pk, starts_at=starts_at)
+        if stage == "before":
+            candidates = candidates.filter(starts_at__gt=now)
+        else:
+            candidates = candidates.filter(starts_at__lte=now)
+        claimed = candidates.filter(**{f"{field}__isnull": True}).update(**{field: now})
+        return Response({"claimed": bool(claimed), "claimed_at": now.isoformat() if claimed else None})
+
+    @action(detail=True, methods=["post"])
+    def release(self, request, pk=None):
+        """Retry a failed native delivery only if this exact claim is still current."""
+        event = self.get_object()
+        stage = request.data.get("stage")
+        if stage not in ("before", "start"):
+            raise ValidationError("Aviso inválido.")
+        field = f"{stage}_notified_at"
+        OutlookEvent.objects.filter(
+            pk=event.pk, starts_at=outlook_sync.aware_datetime(request.data.get("starts_at")),
+            **{field: outlook_sync.aware_datetime(request.data.get("claimed_at"))},
+        ).update(**{field: None})
+        return Response({"released": True})
 
 
 class AppSettingViewSet(viewsets.ModelViewSet):

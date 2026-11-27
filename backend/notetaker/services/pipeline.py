@@ -25,6 +25,7 @@ from notetaker.models import (
 )
 
 from .dates import parse_spoken_date
+from .outlook_sync import has_outlook_event
 from .diarization import diarize_session
 from .lmstudio import (
     ACTIVE_LISTENING_SYSTEM_PROMPT, MEETING_ANALYSIS_SYSTEM_PROMPT,
@@ -996,7 +997,8 @@ def process_summary_job(job: ProcessingJob):
                 "open_questions": [] if job.session_id else result.get("open_questions", []),
             },
         )
-        if job.session_id and (not job.session.title or job.session.title.startswith("Sessão ")):
+        # Outlook owns the initial meeting title, including subjects beginning with "Sessão ".
+        if job.session_id and (not job.session.title or job.session.title.startswith("Sessão ")) and not has_outlook_event(job.session_id):
             _set_job_progress(job.pk, 95, "A renomear a sessão")
             _ensure_job_active(job.pk)
             title = _short_title(result.get("title")) or _keyword_title(transcript)
