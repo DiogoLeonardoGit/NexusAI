@@ -1,3 +1,5 @@
+import { formatDateTime } from "./dates";
+import ActionButton from "./ActionButton";
 import { useEffect, useRef, useState } from "react";
 import { api } from "./api";
 import Select from "./Select";
@@ -95,10 +97,10 @@ export default function Notes({ notes, sessions, projects, refresh, onError, onO
       <label>Título <small>(opcional)</small><input maxLength={240} disabled={busy} value={draft.title} onChange={(event) => setDraft({ ...draft, title: event.target.value })}/></label>
       <label>Conteúdo<textarea required disabled={busy} value={draft.body} onChange={(event) => setDraft({ ...draft, body: event.target.value })} rows={6}/></label>
       {associationFields}
-      <div className="form-actions"><button className="primary-action" disabled={busy || !draft.body.trim()}>{busy && deletingId === null ? "A guardar…" : "Guardar nota"}</button><button type="button" className="secondary-action" disabled={busy} onClick={() => setDraft(null)}>Cancelar</button></div>
+      <div className="form-actions"><ActionButton className="primary-action" disabled={busy || !draft.body.trim()}>{busy && deletingId === null ? "A guardar…" : "Guardar nota"}</ActionButton><ActionButton type="button" className="secondary-action" disabled={busy} onClick={() => setDraft(null)}>Cancelar</ActionButton></div>
     </form>;
   return <div className="notes-workspace">
-    <div className="notes-toolbar"><nav className="section-tabs" aria-label="Origem das notas">{[["all", "Todas"], ["meeting", "De reuniões"], ["personal", "Pessoais"]].map(([value, label]) => <button type="button" key={value} className={kind === value ? "active" : ""} aria-pressed={kind === value} onClick={() => setKind(value)}>{label}</button>)}</nav><button type="button" className="primary-action" disabled={busy} onClick={() => setDraft(emptyNote())}>Nova nota</button></div>
+    <div className="notes-toolbar"><nav className="section-tabs" aria-label="Origem das notas">{[["all", "Todas"], ["meeting", "De reuniões"], ["personal", "Pessoais"]].map(([value, label]) => <ActionButton type="button" key={value} className={kind === value ? "active" : ""} aria-pressed={kind === value} onClick={() => setKind(value)}>{label}</ActionButton>)}</nav><ActionButton type="button" className="primary-action" disabled={busy} onClick={() => setDraft(emptyNote())}>Nova nota</ActionButton></div>
     <div className="notes-filters">
       <label>Pesquisar<input type="search" value={query} placeholder="Título ou conteúdo…" onChange={(event) => setQuery(event.target.value)}/></label>
       <label>Projeto<Select value={project} onChange={(event) => setProject(event.target.value)}><option value="">Todos</option>{projects.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</Select></label>
@@ -113,15 +115,15 @@ export default function Notes({ notes, sessions, projects, refresh, onError, onO
         onDragOver={(event) => { if (draggedNote.current == null || busy || draft) return; event.preventDefault(); event.dataTransfer.dropEffect = "move"; setDropTarget(note.id); }}
         onDrop={(event) => { event.preventDefault(); moveNote(draggedNote.current, note.id); draggedNote.current = null; setDropTarget(null); }}>
         <Content className={isEditing ? "note-inline-editor" : "note-content"} onSubmit={isEditing ? save : undefined}>
-        <div className="projects-heading"><button type="button" className="note-drag-handle" aria-label={`Ordenar nota ${note.title || "sem título"}`} title="Arrastar para ordenar; usar as setas para mover" disabled={busy || Boolean(draft)} draggable={!busy && !draft}
+        <div className="projects-heading"><ActionButton type="button" className="note-drag-handle" aria-label={`Ordenar nota ${note.title || "sem título"}`} title="Arrastar para ordenar; usar as setas para mover" disabled={busy || Boolean(draft)} draggable={!busy && !draft}
           onDragStart={(event) => { draggedNote.current = note.id; event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/plain", String(note.id)); }}
           onDragEnd={() => { draggedNote.current = null; setDropTarget(null); }}
-          onKeyDown={(event) => { const offset = event.key === "ArrowUp" ? -1 : event.key === "ArrowDown" ? 1 : 0; if (!offset) return; event.preventDefault(); const destination = visible[visible.findIndex((item) => item.id === note.id) + offset]; if (destination) moveNote(note.id, destination.id); }}>⠿</button>
+          onKeyDown={(event) => { const offset = event.key === "ArrowUp" ? -1 : event.key === "ArrowDown" ? 1 : 0; if (!offset) return; event.preventDefault(); const destination = visible[visible.findIndex((item) => item.id === note.id) + offset]; if (destination) moveNote(note.id, destination.id); }}>⠿</ActionButton>
           {isEditing ? <input className="note-title-input" aria-label="Título da nota" maxLength={240} disabled={busy} value={draft.title} placeholder={note.session ? "Nota de reunião" : "Nota pessoal"} onChange={(event) => setDraft({ ...draft, title: event.target.value })}/> : <h3>{note.title || (note.session ? "Nota de reunião" : "Nota pessoal")}</h3>}
-          <div className="form-actions">{isEditing ? <><button type="submit" className="text-button" disabled={busy || !draft.body.trim()}>{busy ? "A guardar…" : "Concluir"}</button><button type="button" className="text-button secondary-text" disabled={busy} onClick={() => setDraft(null)}>Cancelar</button></> : <><button type="button" className="text-button" disabled={busy} onClick={() => setDraft({ ...note, title: note.title || "" })}>Editar</button><button type="button" className="text-button danger" disabled={busy} onClick={() => deleteNote(note)}>{deletingId === note.id ? "A eliminar…" : "Eliminar"}</button></>}</div></div>
+          <div className="form-actions">{isEditing ? <><ActionButton type="submit" className="text-button" disabled={busy || !draft.body.trim()}>{busy ? "A guardar…" : "Concluir"}</ActionButton><ActionButton type="button" className="text-button secondary-text" disabled={busy} onClick={() => setDraft(null)}>Cancelar</ActionButton></> : <><ActionButton type="button" className="text-button" disabled={busy} onClick={() => setDraft({ ...note, title: note.title || "" })}>Editar</ActionButton><ActionButton type="button" className="text-button danger" disabled={busy} onClick={() => deleteNote(note)}>{deletingId === note.id ? "A eliminar…" : "Eliminar"}</ActionButton></>}</div></div>
         {isEditing ? <AutoSizeTextarea className="note-body note-body-input" aria-label="Conteúdo da nota" required disabled={busy} value={draft.body} onChange={(event) => setDraft({ ...draft, body: event.target.value })}/> : <p className="note-body">{note.body}</p>}
-        {isEditing ? associationFields : <div className="note-meta"><small>{note.session ? meeting?.title || "Nota de reunião" : "Nota pessoal"} · {new Date(note.updated_at).toLocaleString()}</small>
-          {note.session && <button type="button" className="text-button" onClick={() => onOpenSource({ kind: "note", object_id: note.id, meeting_id: note.session })}>Ver na reunião</button>}
+        {isEditing ? associationFields : <div className="note-meta"><small>{note.session ? meeting?.title || "Nota de reunião" : "Nota pessoal"} · {formatDateTime(note.updated_at)}</small>
+          {note.session && <ActionButton type="button" className="text-button" onClick={() => onOpenSource({ kind: "note", object_id: note.id, meeting_id: note.session })}>Ver na reunião</ActionButton>}
           <OrganizationMenu item={note} sessions={sessions} projects={projects} onSave={async (changes) => {
             try { await api(`/notes/${note.id}/`, { method: "PATCH", body: JSON.stringify(changes) }); await refresh(); }
             catch (error) { onError(error.message); }

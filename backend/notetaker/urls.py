@@ -21,6 +21,7 @@ router.register("outlook/events", views.OutlookEventViewSet, basename="outlook-e
 router.register("active-listening-logs", views.ActiveListeningLogViewSet, basename="active-listening-log")
 
 urlpatterns = [
+    path("task-images/<str:name>", views.task_image),
     path("outlook/", views.outlook_settings),
     path("outlook/sync/", views.outlook_snapshot),
     path("gitlab/", views.gitlab_settings),

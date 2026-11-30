@@ -1,3 +1,4 @@
+import { formatDate, formatDateTime } from "./dates";
 import { useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { api } from "./api";
@@ -9,9 +10,9 @@ function sourceDescription(source) {
   const details = [SOURCE_LABELS[source.kind] || "Fonte"];
   if (source.needs_confirmation) details.push("Por confirmar");
   const date = source.meeting_date || source.created_at;
-  if (date) details.push(new Date(date).toLocaleDateString());
+  if (date) details.push(formatDate(date));
   if (source.kind === "task" && Object.hasOwn(source, "due_at")) {
-    details.push(source.due_at ? `${source.deadline_ambiguous ? "Prazo por confirmar" : "Prazo"}: ${new Date(source.due_at).toLocaleString()}` : "Sem prazo");
+    details.push(source.due_at ? `${source.deadline_ambiguous ? "Prazo por confirmar" : "Prazo"}: ${formatDateTime(source.due_at)}` : "Sem prazo");
   }
   return details.join(" · ");
 }
@@ -65,7 +66,7 @@ export default function AIQuestionBar({ onOpenSource, panelContainer }) {
       </button>)}</div>}
       {preview && <article className="card"><div className="ai-task-panel-heading"><h3>{preview.title || "Resumo diário"}</h3><button type="button" className="text-button" onClick={() => setPreview(null)}>Fechar fonte</button></div><p className="ai-task-answer">{preview.text}</p></article>}
       {answer.basis && <small className="ai-task-as-of">{answer.basis === "general" ? "Conhecimento geral do modelo · sem pesquisa na Internet." : "Dados guardados na aplicação."}</small>}
-      {answer.as_of && <small className="ai-task-as-of">Consultado em {new Date(answer.as_of).toLocaleString()}</small>}
+      {answer.as_of && <small className="ai-task-as-of">Consultado em {formatDateTime(answer.as_of)}</small>}
     </>}
   </section>;
   return <>

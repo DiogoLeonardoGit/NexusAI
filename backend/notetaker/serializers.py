@@ -358,8 +358,24 @@ class TaskTimeEntrySerializer(serializers.ModelSerializer):
 
 
 class TaskSerializer(serializers.ModelSerializer):
+    def create(self, validated_data):
+        """Create the task, local milestone plan, destination labels and reminder atomically."""
+        from .services.task_defaults import apply_task_defaults
+        with transaction.atomic():
+            reminder_offset = validated_data.pop("reminder_offset_minutes", None)
+            planning = validated_data.pop("_local_milestone", None)
+            validated_data.pop("milestone_id", None)
+            task = super().create(validated_data)
+            apply_task_defaults(task)
+            if planning:
+                AppSetting.objects.create(key=f"task_milestone_{task.pk}", value=planning)
+            if task.due_at and not task.due_is_ambiguous and task.status not in (Task.Status.DONE, Task.Status.CANCELLED):
+                Reminder.objects.create(task=task, remind_at=task.due_at - timedelta(minutes=reminder_offset if reminder_offset is not None else 15))
+            return task
+
     gitlab_assignee_id = serializers.IntegerField(min_value=1, allow_null=True, required=False)
     milestone_id = serializers.IntegerField(min_value=1, allow_null=True, required=False, write_only=True)
+    milestone = serializers.SerializerMethodField()
     # Project is derived from the meeting; the legacy model field is not exposed.
     project = serializers.IntegerField(source="session.project_id", read_only=True, allow_null=True, default=None)
     gitlab = serializers.SerializerMethodField()
@@ -424,26 +440,49 @@ class TaskSerializer(serializers.ModelSerializer):
                 "available_tag_ids": list(GitLabLabel.objects.filter(connection=link.connection, project_id=link.project_id,
                                                                        available=True).values_list("tag_id", flat=True))}
 
+    def get_milestone(self, instance):
+        """Expose local planning and linked milestone selections with one UI contract."""
+        if hasattr(instance, "gitlab"):
+            values = {**instance.gitlab.snapshot, **instance.gitlab.pending}
+            identifier = values.get("milestone_id")
+            milestone = values.get("milestone") or {}
+            if not identifier:
+                return None
+            title = milestone.get("title", f"#{identifier}") if milestone.get("id") == identifier else f"#{identifier}"
+            return {"id": identifier, "title": title}
+        planning = AppSetting.objects.filter(key=f"task_milestone_{instance.pk}").values_list("value", flat=True).first()
+        return {"id": planning["id"], "title": planning["title"]} if planning else None
+
     def validate(self, attrs):
         if "milestone_id" in attrs:
-            if self.instance is None or not hasattr(self.instance, "gitlab"):
-                raise serializers.ValidationError({"milestone_id": "Só podes associar milestones a tarefas ligadas ao GitLab."})
+            local = self.instance is None or not hasattr(self.instance, "gitlab")
             milestone_id = attrs["milestone_id"]
+            if local:
+                attrs["_local_milestone"] = None
             if milestone_id is not None:
                 from .services import gitlab
-                link = self.instance.gitlab
+                from .services.gitlab_sync import connection
+                config = connection() if local else self.instance.gitlab.connection
                 try:
-                    available = gitlab.GitLabClient(link.connection).milestones(link.project_id)
+                    if not config.enabled or not gitlab.has_token():
+                        raise gitlab.GitLabError("Ativa a sincronização GitLab para escolher uma milestone.")
+                    client = gitlab.GitLabClient(config)
+                    project_id = (config.project_id or client.project()["id"]) if local else self.instance.gitlab.project_id
+                    available = client.milestones(project_id)
                 except gitlab.GitLabError as exc:
                     raise serializers.ValidationError({"milestone_id": str(exc)}) from exc
-                if not any(item["id"] == milestone_id for item in available):
+                selected = next((item for item in available if item["id"] == milestone_id), None)
+                if selected is None:
                     raise serializers.ValidationError({"milestone_id": "Escolhe uma milestone disponível neste projeto GitLab."})
+                if local:
+                    attrs["_local_milestone"] = {"id": milestone_id, "title": selected["title"], "base_url": config.base_url, "project_id": project_id}
         if "project" in self.initial_data:
             raise serializers.ValidationError({"project": "Associa a tarefa a uma reunião. O projeto é determinado pela reunião."})
         # A single task edit may include planning and an additive time entry.
-        if self.instance is None and ("reminder_offset_minutes" in attrs or "time_entry" in attrs):
-            raise serializers.ValidationError("Cria a tarefa antes de definir lembretes ou registar tempo.")
-        self._validate_edit_details(attrs)
+        if self.instance is None and "time_entry" in attrs:
+            raise serializers.ValidationError("Cria a tarefa antes de registar tempo.")
+        if self.instance is None and "reminder_offset_minutes" in attrs and not attrs.get("due_at"):
+            raise serializers.ValidationError({"due_at": "Define uma data limite para o lembrete."})
         if self.instance is None or not hasattr(self.instance, "gitlab"):
             self._validate_local_owner(attrs)
             return attrs
@@ -525,19 +564,34 @@ class TaskSerializer(serializers.ModelSerializer):
         else:
             attrs.update(owner_name=person["name"][:120], gitlab_assignee_id=person["id"])
 
-    def _validate_edit_details(self, attrs):
-        """Validate the whole edit before any task, reminder or time write occurs."""
-        if "time_entry" in attrs and not attrs.get("estimate_seconds", self.instance.estimate_seconds):
-            raise serializers.ValidationError({"time_entry": "Define uma estimativa antes de registar tempo."})
-
     def update(self, instance, validated_data):
         from .services.gitlab import workflow
         from .services.gitlab_sync import queue_task, sync_lock
+        # Explicit description saves upload images before the edit transaction so uncertain
+        # upload receipts survive validation/network failures and prevent blind retries.
+        if hasattr(instance, "gitlab") and "/task-images/" in validated_data.get("description", ""):
+            from .services import gitlab
+            from .services.task_images import publish_description_images
+            link = instance.gitlab
+            if not link.connection.enabled or not gitlab.writes_enabled() or not gitlab.has_token():
+                raise serializers.ValidationError("Ativa a sincronização e a escrita GitLab para enviar as imagens da descrição.")
+            client = gitlab.GitLabClient(link.connection, allow_writes=True)
+            try:
+                gitlab.validate_identity(link.connection, client.get("/user"))
+                client.get(f"/projects/{link.project_id}/issues/{link.issue_iid}")
+                validated_data["description"] = publish_description_images(validated_data["description"], client, link.project_id)
+            except gitlab.GitLabError as exc:
+                raise serializers.ValidationError(str(exc)) from exc
         with sync_lock, transaction.atomic():
-            # Recheck edit dependencies under the synchronization lock.
-            self._validate_edit_details(validated_data)
             reminder_offset = validated_data.pop("reminder_offset_minutes", None)
             time_entry = validated_data.pop("time_entry", None)
+            if "_local_milestone" in validated_data:
+                planning = validated_data.pop("_local_milestone")
+                validated_data.pop("milestone_id", None)
+                if planning:
+                    AppSetting.objects.update_or_create(key=f"task_milestone_{instance.pk}", defaults={"value": planning})
+                else:
+                    AppSetting.objects.filter(key=f"task_milestone_{instance.pk}").delete()
             # Reuse the existing durable outbox; changing an assignee needs no schema change.
             if "_gitlab_assignees" in validated_data:
                 link = instance.gitlab
@@ -610,6 +664,14 @@ class ReminderSerializer(serializers.ModelSerializer):
 
 
 class AppSettingSerializer(serializers.ModelSerializer):
+    def validate(self, attrs):
+        """Validate task view preferences on direct setting writes as well as upserts."""
+        key = attrs.get("key", self.instance.key if self.instance else None)
+        if key == "task_preferences":
+            from .services.task_defaults import validate_preferences
+            validate_preferences(attrs.get("value", self.instance.value if self.instance else None))
+        return attrs
+
     class Meta:
         model = AppSetting
         fields = "__all__"

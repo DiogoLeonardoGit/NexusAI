@@ -398,7 +398,10 @@ def _persist_meeting_tasks(job, segments, transcript, items):
                     "creation_source": Task.CreationSource.SYSTEM,
                 },
             )
-            # Labels belong to tasks and are assigned independently of the meeting.
+            # Only new extracted tasks receive the configured destination labels.
+            if created:
+                from .task_defaults import apply_task_defaults
+                apply_task_defaults(task)
             if task.due_at and not task.due_is_ambiguous:
                 Reminder.objects.get_or_create(task=task, remind_at=task.due_at)
 
@@ -494,6 +497,8 @@ def process_active_listening_extraction_job(job: ProcessingJob):
                 evidence="",
                 creation_source=Task.CreationSource.SYSTEM,
             )
+            from .task_defaults import apply_task_defaults
+            apply_task_defaults(task)
             if task.due_at and not task.due_is_ambiguous:
                 Reminder.objects.create(task=task, remind_at=task.due_at)
 

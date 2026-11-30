@@ -1,3 +1,4 @@
+import ActionButton from "./ActionButton";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { usePopupOwners } from "./Popup";
@@ -5,7 +6,7 @@ import { usePopupOwners } from "./Popup";
 // Searchable label picker. A portal keeps the menu visible inside organization popovers.
 export default function MultiSelect({ options, value = [], onChange, disabled, label = "Etiquetas", emptyMessage = "Cria etiquetas em Projetos." }) {
   const [open, setOpen] = useState(false), [query, setQuery] = useState(""), [position, setPosition] = useState({});
-  const trigger = useRef(null), menu = useRef(null), search = useRef(null), pending = useRef(false);
+  const trigger = useRef(null), opener = useRef(null), menu = useRef(null), search = useRef(null), pending = useRef(false);
   const id = useId();
   const owners = usePopupOwners();
   const selected = options.filter((option) => value.includes(option.id));
@@ -49,13 +50,13 @@ export default function MultiSelect({ options, value = [], onChange, disabled, l
     try { await onChange(removing ? value.filter((id) => id !== option.id) : [...value, option.id]); }
     finally { pending.current = false; }
   };
-  const close = () => { setOpen(false); trigger.current?.focus({ preventScroll: true }); };
+  const close = () => { setOpen(false); opener.current?.focus({ preventScroll: true }); };
   return <span className="custom-select multi-select">
-    <button ref={trigger} type="button" className="select-trigger" disabled={disabled || !options.length} aria-label={label}
-      aria-expanded={open} aria-haspopup="dialog" aria-controls={open ? id : undefined}
-      onKeyDown={(event) => { if (event.key === "Escape") close(); }} onClick={() => setOpen(!open)}>
-      <span className="selected-labels">{selected.length ? selected.map((option) => <span className="label-chip" key={option.id}><i style={{ backgroundColor: option.color || "#6699cc" }}/>{option.name}</span>) : "Selecionar etiquetas…"}</span><span aria-hidden="true">▾</span>
-    </button>
+    <span ref={trigger} className="select-trigger multi-select-trigger" aria-disabled={Boolean(disabled)} onKeyDown={(event) => { if (event.key === "Escape") close(); }}>
+      {/* The opener precedes chip buttons so clicking a surrounding label never removes a tag. */}
+      <button ref={opener} type="button" className="multi-select-open" role="combobox" disabled={disabled || !options.length} aria-label={label} aria-expanded={open} aria-haspopup="dialog" aria-controls={open ? id : undefined} onClick={() => setOpen(!open)} onKeyDown={(event) => { if (event.key === "ArrowDown") { event.preventDefault(); setOpen(true); } }}/>
+      <span className="selected-labels">{selected.length ? selected.map((option) => <span className="label-chip" key={option.id}><i style={{ backgroundColor: option.color || "#6699cc" }}/>{option.name}<ActionButton type="button" className="tag-remove" disabled={disabled} aria-label={`Remover etiqueta ${option.name}`} onClick={(event) => { event.stopPropagation(); return toggle(option); }}>×</ActionButton></span>) : "Selecionar etiquetas…"}</span><span aria-hidden="true">▾</span>
+    </span>
     {open && createPortal(<div ref={menu} id={id} data-popup-owners={owners} role="dialog" aria-label={label} className="select-menu multi-select-menu" style={{ position: "fixed", ...position }}
       onKeyDown={(event) => { if (event.key === "Escape") { event.stopPropagation(); close(); } }}>
       <input ref={search} type="search" aria-label="Pesquisar etiquetas" placeholder="Pesquisar etiquetas…" value={query} onChange={(event) => setQuery(event.target.value)}/>
@@ -63,7 +64,7 @@ export default function MultiSelect({ options, value = [], onChange, disabled, l
         <input type="checkbox" disabled={disabled} checked={value.includes(option.id)} onChange={() => toggle(option)}/>
         <i className="label-color" style={{ backgroundColor: option.color || "#6699cc" }}/><span>{option.name}</span>
       </label>)}{!filtered.length && <p className="muted">Nenhuma etiqueta encontrada.</p>}</div>
-      <button type="button" className="text-button" onClick={close}>Concluir</button>
+      <ActionButton type="button" className="text-button" onClick={close}>Concluir</ActionButton>
     </div>, document.body)}
     {!options.length && <small>{emptyMessage}</small>}
   </span>;

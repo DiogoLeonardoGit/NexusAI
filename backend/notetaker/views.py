@@ -63,6 +63,19 @@ from .services.search import retrieve, search_filters
 from .services import outlook_sync
 
 
+@api_view(["GET"])
+def task_image(request, name):
+    """Serve local task attachments through the authenticated API."""
+    from .services.task_images import image_path, IMAGE_TYPES
+    path = image_path(name)
+    if path is None:
+        return Response({"detail": "Imagem indisponível."}, status=404)
+    mime = next(mime for mime, extension in IMAGE_TYPES.items() if extension == path.suffix)
+    response = FileResponse(path.open("rb"), content_type=mime)
+    response["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
 def _summary_pending_actions(summary):
     """Format the same live action list for Markdown and HTML/PDF exports."""
     actions = []
@@ -399,7 +412,23 @@ class CaptureSessionViewSet(viewsets.ModelViewSet):
         path = audio_path(chunk) if chunk else None
         if path is None:
             return Response({"detail": "Áudio indisponível."}, status=404)
-        return FileResponse(path.open("rb"), content_type=chunk.mime_type)
+        # Recorder WebM may lack duration/cues; serve seekable PCM without touching originals.
+        from io import BytesIO
+        import wave
+        import numpy as np
+        from faster_whisper.audio import decode_audio
+        try:
+            samples = decode_audio(str(path), sampling_rate=16000)
+            output = BytesIO()
+            with wave.open(output, "wb") as wav:
+                wav.setnchannels(1)
+                wav.setsampwidth(2)
+                wav.setframerate(16000)
+                wav.writeframes((np.clip(samples, -1, 1) * 32767).astype("<i2").tobytes())
+        except (ValueError, RuntimeError, EOFError) as exc:
+            return Response({"detail": "Não foi possível descodificar este bloco de áudio."}, status=422)
+        output.seek(0)
+        return FileResponse(output, content_type="audio/wav")
 
     @action(detail=True, methods=["post"])
     def verify_transcriptions(self, request, pk=None):
@@ -800,6 +829,14 @@ class TaskViewSet(viewsets.ModelViewSet):
     queryset = Task.objects.select_related("session", "source_segment", "gitlab").prefetch_related("tags", "time_entries").all()
     serializer_class = TaskSerializer
 
+    @action(detail=False, methods=["post"], parser_classes=[MultiPartParser], url_path="description-uploads")
+    def description_uploads(self, request):
+        """Attach local raster images to drafts before a task ID exists."""
+        from .services.task_images import store_image
+        if set(request.data) != {"file"} or len(request.FILES.getlist("file")) != 1:
+            raise ValidationError("Envia apenas uma imagem no campo file.")
+        return Response({"markdown": store_image(request.FILES["file"])}, status=201)
+
     def dispatch(self, request, *args, **kwargs):
         """Serialize local task edits against reconciliation to preserve outbox baselines."""
         from .services.gitlab_sync import sync_lock
@@ -843,15 +880,15 @@ class TaskViewSet(viewsets.ModelViewSet):
         if not isinstance(request.data, dict):
             return Response({"detail": "Indica um objeto com task_ids e action."}, status=400)
         operation = request.data.get("action")
-        expected = {"task_ids", "action", "tag_ids"} if operation == "add_labels" else {"task_ids", "action"}
-        if not isinstance(operation, str) or operation not in {"add_labels", "close", "delete"} or set(request.data) != expected:
+        expected = {"task_ids", "action", "tag_ids"} if operation in ("add_labels", "remove_labels") else {"task_ids", "action"}
+        if not isinstance(operation, str) or operation not in {"add_labels", "remove_labels", "close", "delete"} or set(request.data) != expected:
             return Response({"detail": "Indica task_ids e action: delete, close ou add_labels (com tag_ids)."}, status=400)
         identifiers = request.data.get("task_ids")
         if not isinstance(identifiers, list) or not identifiers or any(type(value) is not int or value <= 0 for value in identifiers):
             return Response({"detail": "Seleciona tarefas com IDs inteiros positivos."}, status=400)
         identifiers = set(identifiers)
         label_ids = request.data.get("tag_ids", [])
-        if operation == "add_labels" and (not isinstance(label_ids, list) or not label_ids or any(type(value) is not int or value <= 0 for value in label_ids)):
+        if operation in ("add_labels", "remove_labels") and (not isinstance(label_ids, list) or not label_ids or any(type(value) is not int or value <= 0 for value in label_ids)):
             return Response({"detail": "Seleciona etiquetas com IDs inteiros positivos."}, status=400)
         # Task dispatch already holds the same lock used by GitLab reconciliation.
         with transaction.atomic():
@@ -873,8 +910,9 @@ class TaskViewSet(viewsets.ModelViewSet):
             serializers = []
             skipped = 0
             for task in tasks:
+                existing = set(task.tags.values_list("pk", flat=True))
                 changes = {"status": Task.Status.DONE} if operation == "close" else {
-                    "tags": sorted(set(task.tags.values_list("pk", flat=True)) | set(label_ids))}
+                    "tags": sorted(existing - set(label_ids) if operation == "remove_labels" else existing | set(label_ids))}
                 serializer = self.get_serializer(task, data=changes, partial=True)
                 if not serializer.is_valid():
                     return Response({"detail": f"A tarefa “{task.title}” não permite esta operação. Nenhuma foi alterada.",
@@ -969,7 +1007,7 @@ class TaskViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=["get", "post"], url_path="time")
     def time_entries(self, request, pk=None):
-        """Append time only after an estimate; linked records enter automatic delivery."""
+        """Append validated time independently of estimates; linked records queue delivery."""
         task = self.get_object()
         if request.method == "GET":
             return Response(TaskTimeEntrySerializer(task.time_entries.all(), many=True).data)
@@ -978,13 +1016,11 @@ class TaskViewSet(viewsets.ModelViewSet):
         if not isinstance(request.data, dict) or set(request.data) != {"duration_seconds"}:
             return Response({"detail": "Indica apenas duration_seconds, em minutos inteiros positivos."}, status=400)
         from .services.gitlab_sync import sync_lock
-        # Recheck after acquiring the worker's lock: a remote estimate may change.
+        # Recheck task availability under the same lock used by synchronization.
         with sync_lock, transaction.atomic():
             task = self.get_object()
             if hasattr(task, "gitlab") and (task.gitlab.hidden or not task.gitlab.active):
                 return Response({"detail": "Esta tarefa não está disponível para registar tempo."}, status=400)
-            if task.estimate_seconds <= 0:
-                return Response({"detail": "Define uma estimativa antes de registar tempo."}, status=400)
             serializer = TaskTimeEntrySerializer(data=request.data)
             serializer.is_valid(raise_exception=True)
             serializer.save(task=task)
@@ -1263,6 +1299,9 @@ class AppSettingViewSet(viewsets.ModelViewSet):
         key = str(request.data.get("key", "")).strip()
         if not key:
             return Response({"detail": "key is required"}, status=status.HTTP_400_BAD_REQUEST)
+        if key == "task_preferences":
+            from .services.task_defaults import validate_preferences
+            validate_preferences(request.data.get("value"))
         setting, _ = AppSetting.objects.update_or_create(key=key, defaults={"value": request.data.get("value")})
         return Response(self.get_serializer(setting).data)
 

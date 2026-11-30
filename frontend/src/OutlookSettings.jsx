@@ -1,3 +1,5 @@
+import { formatDateTime } from "./dates";
+import ActionButton from "./ActionButton";
 import { useEffect, useState } from "react";
 
 export default function OutlookSettings({ onError }) {
@@ -35,14 +37,14 @@ export default function OutlookSettings({ onError }) {
       <label>Client ID<input value={clientId} onChange={(event) => setClientId(event.target.value)} disabled={Boolean(busy)} placeholder="ID da aplicação Microsoft Entra" required/></label>
       <label>Tenant<input value={tenant} onChange={(event) => setTenant(event.target.value)} disabled={Boolean(busy)} placeholder="common ou Tenant ID" required/></label>
       <p>Guardar uma nova configuração desliga a conta atual.</p>
-      <button type="submit" className="secondary-action" disabled={!status || Boolean(busy) || status.busy || !changed}>Guardar configuração</button>
+      <ActionButton type="submit" className="secondary-action" disabled={!status || Boolean(busy) || status.busy || !changed}>Guardar configuração</ActionButton>
     </form>
     <div className="form-actions">
-      <button type="button" className="primary-action" disabled={!status?.client_id || changed || Boolean(busy) || status?.busy} onClick={() => run("connect", () => window.notetaker.connectOutlook(), "Conta ligada e calendário sincronizado.")}>{busy === "connect" ? "A aguardar autorização no browser…" : status?.connected ? "Voltar a ligar conta" : "Ligar conta Outlook"}</button>
-      {busy === "connect" && <button type="button" className="secondary-action" onClick={() => window.notetaker.cancelOutlookLogin().catch((error) => onError(error.message))}>Cancelar ligação</button>}
-      {status?.connected && <><button type="button" className="secondary-action" disabled={Boolean(busy) || status.busy} onClick={() => run("sync", () => window.notetaker.syncOutlook(), "Calendário atualizado.")}>Sincronizar agora</button><button type="button" className="secondary-action" disabled={Boolean(busy) || status.busy} onClick={() => run("disconnect", () => window.notetaker.disconnectOutlook(), "Conta desligada. As notas existentes foram preservadas.")}>Desligar conta</button></>}
+      <ActionButton type="button" className="primary-action" disabled={!status?.client_id || changed || Boolean(busy) || status?.busy} onClick={() => run("connect", () => window.notetaker.connectOutlook(), "Conta ligada e calendário sincronizado.")}>{busy === "connect" ? "A aguardar autorização no browser…" : status?.connected ? "Voltar a ligar conta" : "Ligar conta Outlook"}</ActionButton>
+      {busy === "connect" && <ActionButton type="button" className="secondary-action" onClick={() => window.notetaker.cancelOutlookLogin().catch((error) => onError(error.message))}>Cancelar ligação</ActionButton>}
+      {status?.connected && <><ActionButton type="button" className="secondary-action" disabled={Boolean(busy) || status.busy} onClick={() => run("sync", () => window.notetaker.syncOutlook(), "Calendário atualizado.")}>Sincronizar agora</ActionButton><ActionButton type="button" className="secondary-action" disabled={Boolean(busy) || status.busy} onClick={() => run("disconnect", () => window.notetaker.disconnectOutlook(), "Conta desligada. As notas existentes foram preservadas.")}>Desligar conta</ActionButton></>}
     </div>
-    {status?.last_sync_at && <p>Última sincronização: {new Date(status.last_sync_at).toLocaleString("pt-PT")}</p>}
+    {status?.last_sync_at && <p>Última sincronização: {formatDateTime(status.last_sync_at)}</p>}
     {status?.error && <p role="alert">{status.error}</p>}
     {notice && <p role="status">{notice}</p>}
     <details><summary>Como configurar a ligação</summary>

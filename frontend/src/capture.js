@@ -1,3 +1,4 @@
+import { formatDateTime } from "./dates";
 import { api } from "./api";
 
 
@@ -85,7 +86,7 @@ export async function startCapture(onError, microphoneDeviceId = "", automatic =
   // Acquire media before transitioning a prepared meeting, so cancelled prompts preserve it.
   let session = preparedSessionId ? null : await api("/sessions/", {
     method: "POST",
-    body: JSON.stringify({ title: `Sessão ${new Date().toLocaleString()}`, started_at: new Date().toISOString() }),
+    body: JSON.stringify({ title: `Sessão ${formatDateTime(new Date())}`, started_at: new Date().toISOString() }),
   });
   let microphone;
   let display;

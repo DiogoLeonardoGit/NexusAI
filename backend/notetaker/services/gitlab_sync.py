@@ -70,9 +70,21 @@ def publish_task(task):
             raise ValidationError({"detail": "Escolhe pelo menos uma etiqueta principal configurada: " + ", ".join(sorted(primary_labels))})
         if any("," in name for name in names):
             raise ValidationError({"detail": "A API GitLab não permite enviar labels com vírgulas."})
+        from .task_images import publish_description_images
+        # Revalidate locally planned milestones against the destination before publishing.
+        planning = AppSetting.objects.filter(key=f"task_milestone_{task.pk}").values_list("value", flat=True).first()
+        if planning:
+            if planning["base_url"].rstrip("/") != config.base_url.rstrip("/") or planning["project_id"] != config.project_id:
+                raise ValidationError({"detail": "Volta a escolher a milestone para o projeto GitLab atual."})
+            if not any(item["id"] == planning["id"] for item in client.milestones(config.project_id)):
+                raise ValidationError({"detail": "A milestone escolhida já não está disponível no GitLab."})
+        description = publish_description_images(task.description, client, config.project_id)
+        if description != task.description:
+            task.description = description
+            task.save(update_fields=["description"])
         reservation = AppSetting.objects.create(key=publish_key(task.pk), value={"state": "sending", "project_id": config.project_id})
         try:
-            issue = client.create_task(task, config.project_id, assignee_id, names)
+            issue = client.create_task(task, config.project_id, assignee_id, names, **({"milestone_id": planning["id"]} if planning else {}))
         except gitlab.GitLabCreateUncertain:
             reservation.value = {"state": "uncertain", "project_id": config.project_id}
             reservation.save(update_fields=["value"])
@@ -89,6 +101,7 @@ def publish_task(task):
                                       snapshot=state_of(issue), remote_updated_at=parse_datetime(issue.get("updated_at") or ""))
             task.refresh_from_db()
             queue_task(task)
+            AppSetting.objects.filter(key=f"task_milestone_{task.pk}").delete()
             reservation.delete()
         return task
 

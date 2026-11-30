@@ -441,11 +441,12 @@ class GitLabClient:
             raise GitLabCommentUncertain("Envio do comentário sem confirmação. Verifica o GitLab antes de tentar novamente.")
         return {"id": note["id"]}
 
-    def create_task(self, task, project_id, user_id, labels):
+    def create_task(self, task, project_id, user_id, labels, milestone_id=None):
         """Create one explicitly approved issue; labels must be prevalidated by the caller."""
         return self.request(f"/projects/{project_id}/issues", "POST", {
             "title": task.title, "description": description_markdown(task.description),
             "assignee_ids": [user_id] if user_id is not None else [], "labels": ",".join(sorted(labels)),
+            **({"milestone_id": milestone_id} if milestone_id is not None else {}),
         })[0]
 
     def add_spent_time(self, link, duration_seconds):

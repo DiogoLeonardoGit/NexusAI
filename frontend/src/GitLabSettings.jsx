@@ -1,3 +1,5 @@
+import { formatDateTime } from "./dates";
+import ActionButton from "./ActionButton";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { api } from "./api";
 import MultiSelect from "./MultiSelect";
@@ -7,11 +9,12 @@ const STATUS_CATEGORIES = [["pending", "Pendentes"], ["conflicts", "Conflitos"],
 const FIELD_LABELS = { title: "Título", description: "Descrição", state: "Estado", labels: "Etiquetas", due_date: "Prazo", milestone_id: "Milestone", estimate_seconds: "Estimativa", start_date: "Data de início" };
 
 // Keep time entries separate because an uncertain delivery must not be retried blindly.
-function timeEntryDescription(entry) {
+function timeEntryDescription(entry, showPending = true) {
   const hours = Math.floor(entry.duration_seconds / 3600);
   const minutes = Math.floor(entry.duration_seconds % 3600 / 60);
   const seconds = entry.duration_seconds % 60;
   const duration = [hours && `${hours} h`, minutes && `${minutes} min`, seconds && `${seconds} s`].filter(Boolean).join(" ") || "0 min";
+  if (!showPending && entry.sync_state === "pending") return duration;
   return `${duration} · ${entry.sync_state === "pending" ? "Por enviar" : "Envio por confirmar"}`;
 }
 
@@ -36,7 +39,7 @@ export default function GitLabSettings({ onError, refresh }) {
   const panelId = useId(), statButtons = useRef({});
   // Refresh the open category alongside the counters; cancel stale requests on switches.
   useEffect(() => {
-    if (!category || !config) return;
+    if (!category || !config || (category === "pending" && config.read_only)) return;
     const controller = new AbortController();
     let cancelled = false;
     setDetails((previous) => ({ category, loading: true, error: "", results: previous.category === category ? previous.results : [] }));
@@ -47,6 +50,10 @@ export default function GitLabSettings({ onError, refresh }) {
     });
     return () => { cancelled = true; controller.abort(); };
   }, [category, config, detailsRetry]);
+  // A permission change hides the pending category without discarding queued edits.
+  useEffect(() => {
+    if (config?.read_only && category === "pending") setCategory(null);
+  }, [config?.read_only, category]);
   const closeDetails = () => { setCategory(null); statButtons.current[category]?.focus(); };
   const openIssue = async (url) => {
     try {
@@ -100,7 +107,7 @@ export default function GitLabSettings({ onError, refresh }) {
     catch (error) { onError(error.message); }
     finally { setBusy(false); }
   };
-  if (!config) return <article className="card gitlab-settings">{loadError ? <><p role="alert">Não foi possível carregar a integração GitLab: {loadError}</p><button type="button" disabled={busy} onClick={retryLoad}>Tentar novamente</button></> : "A carregar integração GitLab…"}</article>;
+  if (!config) return <article className="card gitlab-settings">{loadError ? <><p role="alert">Não foi possível carregar a integração GitLab: {loadError}</p><ActionButton type="button" disabled={busy} onClick={retryLoad}>Tentar novamente</ActionButton></> : "A carregar integração GitLab…"}</article>;
   const projectName = config.project_path?.split("/").at(-1) || "Não configurado";
   const connectionChanged = draft.base_url !== (config.base_url || "") || draft.project_path !== (config.project_path || "");
   const connectionKey = `${draft.base_url.trim().replace(/\/$/, "")}/${draft.project_path.trim()}`;
@@ -138,7 +145,7 @@ export default function GitLabSettings({ onError, refresh }) {
     <dl className="gitlab-connection-details">
       <div><dt>Projeto</dt><dd><strong>{projectName}</strong><span>{config.base_url.replace(/^https?:\/\//, "")}/{config.project_path}</span></dd></div>
       <div><dt>Conta</dt><dd><strong>{config.username || "Não autenticada"}</strong><span>Conta identificada pelo token GitLab</span></dd></div>
-      <div><dt>Última sincronização</dt><dd><strong>{config.last_sync_at ? new Date(config.last_sync_at).toLocaleString() : "Ainda não realizada"}</strong><span>{config.enabled ? "Atualização a cada 60 segundos" : "Ativa a ligação para importar tarefas"}</span></dd></div>
+      <div><dt>Última sincronização</dt><dd><strong>{config.last_sync_at ? formatDateTime(config.last_sync_at) : "Ainda não realizada"}</strong><span>{config.enabled ? "Atualização a cada 60 segundos" : "Ativa a ligação para importar tarefas"}</span></dd></div>
     </dl>
 
     <details className="gitlab-configuration-panel" open={configurationOpen ?? false} onToggle={(event) => setConfigurationOpen(event.currentTarget.open)}>
@@ -176,9 +183,9 @@ export default function GitLabSettings({ onError, refresh }) {
         <span className={`gitlab-token-state ${config.has_token ? "is-configured" : ""}`}>{config.has_token ? "Token configurado" : "Token por configurar"}</span>
         {!config.has_token && <label>Token pessoal GitLab<input type="password" autoComplete="off" required maxLength={4096} value={token} onChange={(event) => { setToken(event.target.value); setSavedMessage(""); }}/></label>}
         <div className="gitlab-sync-actions gitlab-configuration-actions">
-          <button type="button" className="secondary-action" disabled={busy || !connectionComplete} onClick={(event) => { if (event.currentTarget.form.reportValidity()) testConnection(); }}>Testar conexão</button>
-          <button type="submit" className="secondary-action" disabled={busy || !connectionComplete}>Guardar configuração</button>
-          {config.has_token && <button type="button" className="secondary-action" disabled={busy} onClick={() => run(() => saveToken(""))}>Remover token</button>}
+          <ActionButton type="button" className="secondary-action" disabled={busy || !connectionComplete} onClick={(event) => { if (event.currentTarget.form.reportValidity()) testConnection(); }}>Testar conexão</ActionButton>
+          <ActionButton type="submit" className="secondary-action" disabled={busy || !connectionComplete}>Guardar configuração</ActionButton>
+          {config.has_token && <ActionButton type="button" className="secondary-action" disabled={busy} onClick={() => run(() => saveToken(""))}>Remover token</ActionButton>}
         </div>
         {!config.has_token && !window.notetaker?.saveGitLabToken && <p role="status">No browser, o token fica apenas em memória até o backend reiniciar.</p>}
       </fieldset>
@@ -187,20 +194,20 @@ export default function GitLabSettings({ onError, refresh }) {
     {savedMessage && <p role="status">{savedMessage}</p>}
 
     <div className="gitlab-sync-stats" role="group" aria-label="Resumo da sincronização">
-      {STATUS_CATEGORIES.map(([key, label]) => <button type="button" key={key} ref={(element) => { statButtons.current[key] = element; }} className={config[key] > 0 ? `has-items stat-${key}` : ""} aria-expanded={category === key} aria-controls={panelId} onClick={() => setCategory(category === key ? null : key)}><strong>{config[key] ?? 0}</strong><span>{label}</span></button>)}
+      {STATUS_CATEGORIES.filter(([key]) => key !== "pending" || !config.read_only).map(([key, label]) => <ActionButton type="button" key={key} ref={(element) => { statButtons.current[key] = element; }} className={config[key] > 0 ? `has-items stat-${key}` : ""} aria-expanded={category === key} aria-controls={panelId} onClick={() => setCategory(category === key ? null : key)}><strong>{config[key] ?? 0}</strong><span>{label}</span></ActionButton>)}
     </div>
-    {category && <section className="gitlab-status-list" id={panelId} aria-labelledby={`${panelId}-title`} aria-busy={listing.loading} onKeyDown={(event) => { if (event.key === "Escape") { event.stopPropagation(); closeDetails(); } }}>
-      <div className="gitlab-status-list-heading"><h3 id={`${panelId}-title`}>{STATUS_CATEGORIES.find(([key]) => key === category)[1]}</h3><button type="button" className="text-button" onClick={closeDetails}>Fechar lista</button></div>
+    {category && !(config.read_only && category === "pending") && <section className="gitlab-status-list" id={panelId} aria-labelledby={`${panelId}-title`} aria-busy={listing.loading} onKeyDown={(event) => { if (event.key === "Escape") { event.stopPropagation(); closeDetails(); } }}>
+      <div className="gitlab-status-list-heading"><h3 id={`${panelId}-title`}>{STATUS_CATEGORIES.find(([key]) => key === category)[1]}</h3><ActionButton type="button" className="text-button" onClick={closeDetails}>Fechar lista</ActionButton></div>
       {listing.loading && <p role="status">A atualizar a lista…</p>}
-      {listing.error ? <div role="alert"><p>Não foi possível carregar as tarefas: {listing.error}</p><button type="button" className="secondary-action" onClick={() => setDetailsRetry((value) => value + 1)}>Tentar novamente</button></div> : <>
+      {listing.error ? <div role="alert"><p>Não foi possível carregar as tarefas: {listing.error}</p><ActionButton type="button" className="secondary-action" onClick={() => setDetailsRetry((value) => value + 1)}>Tentar novamente</ActionButton></div> : <>
         {!listing.loading && !listing.results.length && <p className="empty">Não existem tarefas nesta categoria.</p>}
         {!!listing.results.length && <ul>{listing.results.map((item) => <li key={item.task_id}>
-          <div className="gitlab-status-task-heading"><strong>#{item.issue_iid} · {item.title || "Tarefa sem título"}</strong><button type="button" className="text-button" onClick={() => openIssue(item.web_url)}>Abrir no GitLab</button></div>
-          {item.pending_fields.length > 0 && <p>Alterações por enviar: {item.pending_fields.map((field) => FIELD_LABELS[field] || field).join(", ")}.</p>}
+          <div className="gitlab-status-task-heading"><strong>#{item.issue_iid} · {item.title || "Tarefa sem título"}</strong><ActionButton type="button" className="text-button" onClick={() => openIssue(item.web_url)}>Abrir no GitLab</ActionButton></div>
+          {!config.read_only && item.pending_fields.length > 0 && <p>Alterações por enviar: {item.pending_fields.map((field) => FIELD_LABELS[field] || field).join(", ")}.</p>}
           {item.conflict_fields.length > 0 && <p>Campos em conflito: {item.conflict_fields.map((field) => FIELD_LABELS[field] || field).join(", ")}.</p>}
-          {item.time_entries.map((entry, index) => <p key={index}>Tempo: {timeEntryDescription(entry)}{entry.error && <span className="gitlab-status-task-error"> · {entry.error}</span>}</p>)}
+          {item.time_entries.filter((entry) => !config.read_only || entry.sync_state !== "pending" || entry.error).map((entry, index) => <p key={index}>Tempo: {timeEntryDescription(entry, !config.read_only)}{entry.error && <span className="gitlab-status-task-error"> · {entry.error}</span>}</p>)}
           {(item.hidden || !item.active) && <p>{[item.hidden && "Oculta nesta app", !item.active && "Sem atribuição / acesso"].filter(Boolean).join(" · ")}</p>}
-          {item.hidden && <><button type="button" className="secondary-action" disabled={busy || listing.loading} onClick={() => run(() => api(`/tasks/${item.task_id}/unhide/`, { method: "POST" }))}>Voltar a mostrar</button>{!item.active && <p>A tarefa só volta às listas normais quando tiveres novamente atribuição e acesso.</p>}</>}
+          {item.hidden && <><ActionButton type="button" className="secondary-action" disabled={busy || listing.loading} onClick={() => run(() => api(`/tasks/${item.task_id}/unhide/`, { method: "POST" }))}>Voltar a mostrar</ActionButton>{!item.active && <p>A tarefa só volta às listas normais quando tiveres novamente atribuição e acesso.</p>}</>}
           {item.error && <p className="gitlab-status-task-error">{item.error}</p>}
         </li>)}</ul>}
       </>}
@@ -209,10 +216,10 @@ export default function GitLabSettings({ onError, refresh }) {
 
     <label className="gitlab-write-toggle"><input type="checkbox" checked={!config.read_only} disabled={busy} onChange={(event) => { run(() => api("/gitlab/", { method: "PATCH", body: JSON.stringify({ write_enabled: event.target.checked }) })); }}/><span>Permitir escrita no GitLab<small>As alterações e os tempos são enviados automaticamente. Publicar tarefas locais continua a exigir o botão da tarefa.</small></span></label>
     <div className="gitlab-settings-footer">
-      <div className="gitlab-sync-explanation"><strong>{config.read_only ? "Apenas consulta e importação" : "Envio automático ativo"}</strong><p>{config.read_only ? "Escritas remotas bloqueadas. As alterações locais ficam pendentes até ativares a escrita." : "Título, descrição, estado, etiquetas, estimativas e tempos são enviados a cada sincronização. Tarefas com conflitos ficam pendentes."}</p><small>{config.enabled ? "Consulta automaticamente com a app em execução, incluindo minimizada." : "Enquanto desativada, não são feitos pedidos ao GitLab."}</small></div>
-      <div className="gitlab-sync-actions"><button type="button" className="secondary-action" disabled={busy || (!config.enabled && (!config.has_token || !config.base_url || !config.project_path || connectionChanged))} onClick={() => run(() => api("/gitlab/", { method: "PATCH", body: JSON.stringify({ enabled: !config.enabled }) }))}>{config.enabled ? "Desativar sincronização" : "Ativar sincronização"}</button>
+      <div className="gitlab-sync-explanation"><strong>{config.read_only ? "Apenas consulta e importação" : "Envio automático ativo"}</strong><p>{config.read_only ? "Escritas remotas bloqueadas. Podes continuar a editar e registar tempo localmente." : "Título, descrição, estado, etiquetas, estimativas e tempos são enviados a cada sincronização. Tarefas com conflitos ficam pendentes."}</p><small>{config.enabled ? "Consulta automaticamente com a app em execução, incluindo minimizada." : "Enquanto desativada, não são feitos pedidos ao GitLab."}</small></div>
+      <div className="gitlab-sync-actions"><ActionButton type="button" className="secondary-action" disabled={busy || (!config.enabled && (!config.has_token || !config.base_url || !config.project_path || connectionChanged))} onClick={() => run(() => api("/gitlab/", { method: "PATCH", body: JSON.stringify({ enabled: !config.enabled }) }))}>{config.enabled ? "Desativar sincronização" : "Ativar sincronização"}</ActionButton>
 
-        <button type="button" className="secondary-action" disabled={busy || !config.enabled || !config.has_token} onClick={() => run(() => api("/gitlab/sync/", { method: "POST" }))}>Forçar sincronização</button></div>
+        <ActionButton type="button" className="secondary-action" disabled={busy || !config.enabled || !config.has_token} onClick={() => run(() => api("/gitlab/sync/", { method: "POST" }))}>Forçar sincronização</ActionButton></div>
     </div>
   </article>;
 }

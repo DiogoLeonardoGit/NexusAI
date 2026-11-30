@@ -1,3 +1,4 @@
+import ActionButton from "./ActionButton";
 import { useEffect, useRef, useState } from "react";
 import { api, apiAudio } from "./api";
 import Select from "./Select";
@@ -37,6 +38,7 @@ export default function AudioTrimEditor({ meeting, disabled, onApplied, onError,
   const last = +new Date(meeting.ended_at || meeting.started_at);
   const tracks = chunks.filter((chunk) => chunk.source === source).sort((a, b) => +new Date(a.started_at) - +new Date(b.started_at));
   const hasAvailableAudio = tracks.some((chunk) => chunk.available);
+  const loadingAudio = Boolean(chosen && !audioUrl && seekTarget.current.play);
   const duration = Math.max(0, last - first);
   const blocked = busy || disabled;
   const valid = startTime >= first && endTime <= last && startTime < endTime;
@@ -162,7 +164,7 @@ export default function AudioTrimEditor({ meeting, disabled, onApplied, onError,
             if (!(event.key in changes) && event.key !== "Home" && event.key !== "End") return;
             event.preventDefault(); seek(event.key === "Home" ? first : event.key === "End" ? last : Math.max(first, Math.min(last, cursor + changes[event.key])), playing);
           }}><span className="trim-selected"/><span className="trim-playhead"/></div>
-        {["start", "end"].map((boundary) => <button key={boundary} type="button" role="slider" className={`trim-handle trim-handle-${boundary}`} disabled={blocked || !duration}
+        {["start", "end"].map((boundary) => <ActionButton key={boundary} type="button" role="slider" className={`trim-handle trim-handle-${boundary}`} disabled={blocked || !duration}
           aria-label={boundary === "start" ? "Início do corte" : "Fim do corte"} aria-valuemin={boundary === "start" ? 0 : (startTime - first + minimumInterval) / 1000}
           aria-valuemax={boundary === "start" ? (endTime - first - minimumInterval) / 1000 : duration / 1000}
           aria-valuenow={((boundary === "start" ? startTime : endTime) - first) / 1000} aria-valuetext={elapsedTime((boundary === "start" ? startTime : endTime) - first)}
@@ -171,13 +173,13 @@ export default function AudioTrimEditor({ meeting, disabled, onApplied, onError,
           onPointerMove={(event) => { if (event.currentTarget.hasPointerCapture(event.pointerId)) moveBoundary(boundary, pointerTime(event)); }}
           onPointerUp={(event) => { if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId); }}>
           <span aria-hidden="true"/>
-        </button>)}
+        </ActionButton>)}
         <output className="trim-boundary-time trim-boundary-time-start" aria-label="Início do corte" aria-live="off">{elapsedTime(startTime - first)}</output>
         <output className="trim-boundary-time trim-boundary-time-end" aria-label="Fim do corte" aria-live="off">{elapsedTime(endTime - first)}</output>
       </div>
-      <div className="trim-playback"><button type="button" className="secondary-action trim-play-toggle" disabled={blocked || !valid || !hasAvailableAudio} onClick={togglePlayback} aria-label={playing ? "Pausar áudio" : "Reproduzir áudio"} title={playing ? "Pausar" : "Reproduzir"}>
-        <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">{playing ? <path d="M6 4h4v16H6zm8 0h4v16h-4z" fill="currentColor"/> : <path d="m8 4 12 8-12 8z" fill="currentColor"/>}</svg>
-      </button><output aria-live="off">{elapsedTime(cursor - first)} <span>/ {elapsedTime(duration)}</span></output></div>
+      <div className="trim-playback"><ActionButton type="button" className="secondary-action trim-play-toggle" disabled={blocked || !valid || !hasAvailableAudio} aria-busy={loadingAudio} onClick={togglePlayback} aria-label={playing ? "Pausar áudio" : "Reproduzir áudio"} title={playing ? "Pausar" : "Reproduzir"}>
+        {loadingAudio ? <span className="spinner"/> : <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">{playing ? <path d="M6 4h4v16H6zm8 0h4v16h-4z" fill="currentColor"/> : <path d="m8 4 12 8-12 8z" fill="currentColor"/>}</svg>}
+      </ActionButton><output aria-live="off">{elapsedTime(cursor - first)} <span>/ {elapsedTime(duration)}</span></output></div>
       {chunksLoaded && !hasAvailableAudio && <p className="trim-help" role="status">{chunks.some((chunk) => chunk.available)
         ? "Áudio indisponível nesta fonte. Escolhe outra fonte em Ouvir."
         : "Áudio indisponível para reprodução. A transcrição mantém-se disponível."}</p>}
@@ -197,7 +199,7 @@ export default function AudioTrimEditor({ meeting, disabled, onApplied, onError,
       }} onError={() => { seekTarget.current.play = false; setPlaying(false); setChosen(null); setAudioUrl(""); onError("Não foi possível reproduzir este bloco de áudio."); }}/>} 
       <p className="trim-help trim-cut-notice">O corte é definitivo e aplica-se às duas fontes de áudio.</p>
       {!valid && <p role="alert">Escolhe um intervalo válido dentro da reunião.</p>}
-      <button type="button" className="secondary-action danger trim-apply" onClick={apply} disabled={!valid || busy || disabled}>{busy ? "A cortar…" : "Aplicar corte e verificar transcrição"}</button>
+      <ActionButton type="button" className="secondary-action danger trim-apply" onClick={apply} disabled={!valid || busy || disabled}>{busy ? "A cortar…" : "Aplicar corte e verificar transcrição"}</ActionButton>
     </fieldset>
   </article>;
 }

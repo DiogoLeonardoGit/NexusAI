@@ -1,8 +1,33 @@
 import { Fragment } from "react";
 
 // Render the commonly used GitLab Markdown subset as React elements, never raw HTML.
-function inline(text, depth = 0) {
+function inline(text, depth = 0, parseHtml = true) {
   if (depth > 12) return text;
+  if (parseHtml && /<\/?[a-z][^>]*>/i.test(text)) {
+    // Mask inline code before parsing HTML so examples remain literal and readable.
+    const code = [];
+    const masked = text.replace(/(`+)([^`]*?)\1/g, (match, delimiter, content) => {
+      code.push(content); return `\uE000${code.length - 1}\uE001`;
+    });
+    const document = new DOMParser().parseFromString(masked, "text/html");
+    // Build React elements from an allowlist; never adopt nodes or arbitrary attributes.
+    const render = (node, key, level = 0) => {
+      if (level > 12) return null;
+      if (node.nodeType === 3) return <Fragment key={key}>{node.textContent.split(/(\uE000\d+\uE001)/).map((part, index) => /^\uE000\d+\uE001$/.test(part) ? <code key={index}>{code[Number(part.slice(1, -1))]}</code> : <Fragment key={index}>{inline(part, depth + 1, false)}</Fragment>)}</Fragment>;
+      if (node.nodeType !== 1 || ["SCRIPT", "STYLE", "IFRAME", "OBJECT", "SVG", "MATH"].includes(node.tagName)) return null;
+      const children = Array.from(node.childNodes).map((child, index) => render(child, index, level + 1));
+      const tag = node.tagName.toLowerCase();
+      if (tag === "a") {
+        const href = node.getAttribute("href") || "";
+        return /^(https?:\/\/|mailto:|#|\/(?!\/))/i.test(href) && !/[\u0000-\u0020\\]/.test(href) ? <a key={key} href={href} target="_blank" rel="noreferrer">{children}</a> : <Fragment key={key}>{children}</Fragment>;
+      }
+      if (tag === "code") return <code key={key}>{node.textContent}</code>;
+      const allowed = { strong: "strong", b: "strong", em: "em", i: "em", s: "del", strike: "del", del: "del", u: "u", br: "br", p: "span", div: "span", ul: "ul", ol: "ol", li: "li" };
+      const Tag = allowed[tag];
+      return Tag ? tag === "br" ? <br key={key}/> : <Tag key={key}>{children}{["p", "div"].includes(tag) && <br/>}</Tag> : <Fragment key={key}>{children}</Fragment>;
+    };
+    return Array.from(document.body.childNodes).map((node, index) => render(node, index));
+  }
   const tokens = /\\(?<escape>[\\`*_{}\[\]()#+.!>~\-])|(?<code>`+)(?<codeText>[^`]*?)\k<code>|\*\*\*(?<bothText>\S(?:[\s\S]*?\S)?)\*\*\*|\*\*(?<boldText>\S(?:[\s\S]*?\S)?)\*\*(?!\*)|(?<![\p{L}\p{N}])__(?<underBoldText>\S(?:[\s\S]*?\S)?)__(?![\p{L}\p{N}_])|~~(?<strike>\S(?:[\s\S]*?\S)?)~~|\*(?<italicText>\S(?:[\s\S]*?\S)?)\*(?!\*)|(?<![\p{L}\p{N}])_(?<underItalicText>\S(?:[\s\S]*?\S)?)_(?![\p{L}\p{N}_])|\[(?<label>[^\]\n]+)\]\((?<url><[^>\n]+>|(?:[^\s()]|\([^()]*\))+)(?:\s+"[^"\n]*")?\)|(?<newline>\n)/gu;
   const result = [];
   let start = 0;

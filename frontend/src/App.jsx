@@ -1,26 +1,31 @@
+import { formatDate, formatDateTime } from "./dates";
+import ActionButton from "./ActionButton";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 
 import { api, apiText } from "./api";
 import AudioTrimEditor, { transcriptionNotice } from "./AudioTrimEditor";
 import Select from "./Select";
 import MultiSelect from "./MultiSelect";
+import DateTimePicker, { DatePicker } from "./DateTimePicker";
 import Popup, { useOutsideDismiss } from "./Popup";
 import GitLabSettings, { GitLabIcon, LocalToGitLabIcon } from "./GitLabSettings";
 import Notes from "./Notes";
-import OutlookCalendar from "./OutlookCalendar";
+import OutlookCalendar, { UpcomingMeetings } from "./OutlookCalendar";
 import OutlookSettings from "./OutlookSettings";
 import AIQuestionBar from "./AIQuestionBar";
 import GitLabCommentBody from "./GitLabCommentBody";
 import MarkdownBody from "./MarkdownBody";
 import MarkdownEditor from "./MarkdownEditor";
+import TaskViewSettings, { useTaskPreferences, initialViews, matchesView, DEFAULT_FILTERS } from "./TaskViews";
 import nexusSymbol from "./assets/nexus-symbol.png";
 import AISetupGuide, { useAIAvailability } from "./AISetupGuide";
-import { moveTaskLabels, tasksForLabelView } from "./taskLabels";
+import { moveTaskLabels } from "./taskLabels";
 import { startActiveListening, startCapture } from "./capture";
 
 
 const VIEWS = ["Hoje", "Tarefas", "Projetos", "Reuniões", "Notas", "Pesquisa", "Definições", "Logs"];
-const REMINDER_OPTIONS = [[0, "Na hora"], [5, "5 minutos antes"], [15, "15 minutos antes"], [30, "30 minutos antes"], [60, "1 hora antes"], [1440, "1 dia antes"]];
+const REMINDER_OPTIONS = [[0, "Na hora"], [5, "5 minutos antes"], [15, "15 minutos antes"], [30, "30 minutos antes"], [60, "1 hora antes"], [1440, "1 dia antes"], [2880, "2 dias antes"], [4320, "3 dias antes"], [7200, "5 dias antes"], [10080, "1 semana antes"]];
 
 // GitLab uses working days: a month is four weeks, a week five eight-hour days.
 const GITLAB_TIME_UNITS = [["mo", 576000], ["w", 144000], ["d", 28800], ["h", 3600], ["m", 60]];
@@ -143,7 +148,7 @@ function localDateValue(date = new Date()) {
 }
 
 function formatCalendarDate(value) {
-  return new Date(`${value}T12:00:00`).toLocaleDateString("pt-PT", { dateStyle: "long" });
+  return formatDate(value);
 }
 
 // Use the user's calendar day, not a UTC date, to classify deadlines.
@@ -200,7 +205,7 @@ function ReferenceInfo({ children, label = "Referências" }) {
   return <span ref={root} className="reference-info" onMouseEnter={() => setOpen(true)} onMouseLeave={(event) => { if (!event.currentTarget.contains(document.activeElement)) setOpen(false); }}
     onFocus={() => setOpen(true)} onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false); }}
     onKeyDown={(event) => { if (event.key === "Escape") { event.stopPropagation(); setOpen(false); } }}>
-    <button type="button" className="info-button" aria-label={label} aria-expanded={open} aria-controls={open ? id : undefined} onClick={() => setOpen(true)}>ⓘ</button>
+    <ActionButton type="button" className="info-button" aria-label={label} aria-expanded={open} aria-controls={open ? id : undefined} onClick={() => setOpen(true)}>ⓘ</ActionButton>
     {open && <span id={id} className="reference-panel" role="region" aria-label={label}>{children}</span>}
   </span>;
 }
@@ -253,8 +258,8 @@ function Projects({ projects, tags, sessions, tasks, notes, summaries, refresh, 
     finally { setBusy(""); }
   };
   return <div className="projects-workspace">
-    {project && <button type="button" className="back" onClick={() => { setSelected(null); setForm(null); }}>← Todos os projetos</button>}
-    {!project && <div className="projects-heading"><div><h2>Os teus projetos</h2><p>Reuniões, notas e tarefas organizadas por projeto.</p></div><div className="form-actions"><button type="button" className="primary-action" disabled={Boolean(busy)} onClick={() => { setEditingProject(null); setForm(form === "project" ? null : "project"); }}>Novo projeto</button><button type="button" className="secondary-action" disabled={Boolean(busy)} onClick={() => { setEditingTag(null); setForm(form === "tags" ? null : "tags"); }}>Gerir etiquetas</button></div></div>}
+    {project && <ActionButton type="button" className="back" onClick={() => { setSelected(null); setForm(null); }}>← Todos os projetos</ActionButton>}
+    {!project && <div className="projects-heading"><div><h2>Os teus projetos</h2><p>Reuniões, notas e tarefas organizadas por projeto.</p></div><div className="form-actions"><ActionButton type="button" className="primary-action" disabled={Boolean(busy)} onClick={() => { setEditingProject(null); setForm(form === "project" ? null : "project"); }}>Novo projeto</ActionButton><ActionButton type="button" className="secondary-action" disabled={Boolean(busy)} onClick={() => { setEditingTag(null); setForm(form === "tags" ? null : "tags"); }}>Gerir etiquetas</ActionButton></div></div>}
     {success && <p className="project-success" role="status">{success}</p>}
     {form && <div className="organization-forms">
       {form === "project" && <form className="organization-form" onSubmit={projectSubmit}>
@@ -262,39 +267,39 @@ function Projects({ projects, tags, sessions, tasks, notes, summaries, refresh, 
         <label>Nome<input required maxLength={120} disabled={Boolean(busy)} value={editingProject ? editingProject.name : name} onChange={(event) => editingProject ? setEditingProject({ ...editingProject, name: event.target.value }) : setName(event.target.value)} placeholder="Ex.: Cliente, produto ou iniciativa"/></label>
         <label>Descrição <small>(opcional)</small><textarea disabled={Boolean(busy)} value={editingProject ? editingProject.description : description} onChange={(event) => editingProject ? setEditingProject({ ...editingProject, description: event.target.value }) : setDescription(event.target.value)} placeholder="O que está a ser desenvolvido?" rows={2}/></label>
         {formError.projects && <p className="field-error" role="alert">{formError.projects}</p>}
-        <div className="form-actions"><button className="primary-action" type="submit" disabled={Boolean(busy) || !(editingProject ? editingProject.name : name).trim()}>{busy === "projects" && <Spinner/>}{editingProject ? "Guardar projeto" : "Criar projeto"}</button><button className="secondary-action" type="button" onClick={() => { setEditingProject(null); setForm(null); }}>Cancelar</button></div>
+        <div className="form-actions"><ActionButton className="primary-action" type="submit" disabled={Boolean(busy) || !(editingProject ? editingProject.name : name).trim()}>{busy === "projects" && <Spinner/>}{editingProject ? "Guardar projeto" : "Criar projeto"}</ActionButton><ActionButton className="secondary-action" type="button" onClick={() => { setEditingProject(null); setForm(null); }}>Cancelar</ActionButton></div>
       </form>}
       {form === "tags" && <div className="organization-form">
         <form onSubmit={tagSubmit}><h3>{editingTag ? "Editar etiqueta" : "Etiquetas"}</h3><p className="muted">Usa etiquetas para ligar assuntos entre projetos.</p>
           <label>Nome<input required maxLength={80} disabled={Boolean(busy)} value={editingTag ? editingTag.name : tagName} onChange={(event) => editingTag ? setEditingTag({ ...editingTag, name: event.target.value }) : setTagName(event.target.value)} placeholder="Ex.: Planeamento"/></label>
           {formError.tags && <p className="field-error" role="alert">{formError.tags}</p>}
-          <div className="form-actions"><button className="primary-action" type="submit" disabled={Boolean(busy) || !(editingTag ? editingTag.name : tagName).trim()}>{busy === "tags" && <Spinner/>}{editingTag ? "Guardar etiqueta" : "Criar etiqueta"}</button><button className="secondary-action" type="button" onClick={() => { setEditingTag(null); setForm(null); }}>Cancelar</button></div>
+          <div className="form-actions"><ActionButton className="primary-action" type="submit" disabled={Boolean(busy) || !(editingTag ? editingTag.name : tagName).trim()}>{busy === "tags" && <Spinner/>}{editingTag ? "Guardar etiqueta" : "Criar etiqueta"}</ActionButton><ActionButton className="secondary-action" type="button" onClick={() => { setEditingTag(null); setForm(null); }}>Cancelar</ActionButton></div>
         </form>
-        <div className="tag-management">{tags.map((tag) => <div className="tag-management-item" key={tag.id}><button type="button" className="tag-pill" disabled={Boolean(busy)} onClick={() => { setEditingTag({ ...tag }); setFormError({}); }}>{tag.name}<span aria-hidden="true">✎</span><span className="sr-only">Editar etiqueta</span></button><button type="button" className="text-button danger" aria-label={`Eliminar etiqueta ${tag.name}`} disabled={Boolean(busy) || tag.is_gitlab} title={tag.is_gitlab ? "Etiqueta gerida no GitLab" : "Eliminar etiqueta local"} onClick={() => deleteTag(tag)}>Eliminar</button></div>)}</div>
+        <div className="tag-management">{tags.map((tag) => <div className="tag-management-item" key={tag.id}><ActionButton type="button" className="tag-pill" disabled={Boolean(busy)} onClick={() => { setEditingTag({ ...tag }); setFormError({}); }}>{tag.name}<span aria-hidden="true">✎</span><span className="sr-only">Editar etiqueta</span></ActionButton><ActionButton type="button" className="text-button danger" aria-label={`Eliminar etiqueta ${tag.name}`} disabled={Boolean(busy) || tag.is_gitlab} title={tag.is_gitlab ? "Etiqueta gerida no GitLab" : "Eliminar etiqueta local"} onClick={() => deleteTag(tag)}>Eliminar</ActionButton></div>)}</div>
       </div>}
     </div>}
-    {!project && (projects.length ? <div className="project-grid">{projects.map((item) => <button type="button" className={`project-tile ${selected === item.id ? "selected" : ""}`} aria-pressed={selected === item.id} key={item.id} onClick={() => setSelected(item.id)}><strong>{item.name}</strong><p>{item.description || "Sem descrição"}</p><small>{sessions.filter((session) => session.project === item.id).length} reuniões · {tasks.filter((task) => matchesOrganization(task, item.id, "", sessions, true)).length} tarefas</small></button>)}</div> : <div className="project-empty"><strong>A tua próxima reunião pode ter um lugar.</strong><p>Usa “Novo projeto” para começar e associa-lhe reuniões.</p></div>)}
+    {!project && (projects.length ? <div className="project-grid">{projects.map((item) => <ActionButton type="button" className={`project-tile ${selected === item.id ? "selected" : ""}`} aria-pressed={selected === item.id} key={item.id} onClick={() => setSelected(item.id)}><strong>{item.name}</strong><p>{item.description || "Sem descrição"}</p><small>{sessions.filter((session) => session.project === item.id).length} reuniões · {tasks.filter((task) => matchesOrganization(task, item.id, "", sessions, true)).length} tarefas</small></ActionButton>)}</div> : <div className="project-empty"><strong>A tua próxima reunião pode ter um lugar.</strong><p>Usa “Novo projeto” para começar e associa-lhe reuniões.</p></div>)}
     {project && <section className="project-detail">
-      <div className="projects-heading"><div className="project-heading-content"><div className="project-title-row"><h2>{project.name}</h2><button type="button" className="secondary-action project-edit-button" disabled={Boolean(busy)} onClick={() => { setEditingProject({ ...project }); setFormError({}); setForm("project"); }}>Editar projeto</button></div><p>{project.description}</p><small>{projectSessions.length} reuniões · {projectTasks.length} tarefas · {projectNotes.length} notas</small></div></div>
+      <div className="projects-heading"><div className="project-heading-content"><div className="project-title-row"><h2>{project.name}</h2><ActionButton type="button" className="secondary-action project-edit-button" disabled={Boolean(busy)} onClick={() => { setEditingProject({ ...project }); setFormError({}); setForm("project"); }}>Editar projeto</ActionButton></div><p>{project.description}</p><small>{projectSessions.length} reuniões · {projectTasks.length} tarefas · {projectNotes.length} notas</small></div></div>
       <h3>Reuniões e decisões</h3>
       <div className="card-list">{projectSessions.length ? projectSessions.map((meeting) => <details className="project-meeting-group" key={meeting.id}>
-        <summary className="card project-meeting"><strong>{meeting.title || "Reunião sem título"}</strong><small>{new Date(meeting.started_at).toLocaleDateString()}</small><button type="button" className="text-button project-open-meeting" onClick={(event) => { event.preventDefault(); event.stopPropagation(); onOpen({ kind: "session", object_id: meeting.id, meeting_id: meeting.id }); }}>Abrir reunião →</button></summary>
+        <summary className="card project-meeting"><strong>{meeting.title || "Reunião sem título"}</strong><small>{formatDate(meeting.started_at)}</small><ActionButton type="button" className="text-button project-open-meeting" onClick={(event) => { event.preventDefault(); event.stopPropagation(); onOpen({ kind: "session", object_id: meeting.id, meeting_id: meeting.id }); }}>Abrir reunião →</ActionButton></summary>
         <div className="project-meeting-content">
           {summaries.filter((summary) => summary.kind === "meeting" && summary.session === meeting.id).map((summary) => <div key={summary.id} role="link" tabIndex={0} className="project-summary-link"
             onClick={() => onOpen({ kind: "summary", object_id: summary.id, meeting_id: meeting.id })}
             onKeyDown={(event) => { if (event.key === "Enter" && event.target === event.currentTarget) onOpen({ kind: "summary", object_id: summary.id, meeting_id: meeting.id }); }}>
             <SummaryCard summary={summary} title="Resumo" onOpenTask={onOpen}/></div>)}
-          <h4>Notas</h4><div className="card-list">{notes.filter((note) => note.session === meeting.id).map((note) => <button type="button" className="card project-content-link" key={note.id} onClick={() => onOpen({ kind: "note", object_id: note.id, meeting_id: meeting.id })}><strong>{note.title || "Nota pessoal"}</strong><p>{note.body}</p></button>)}</div>
+          <h4>Notas</h4><div className="card-list">{notes.filter((note) => note.session === meeting.id).map((note) => <ActionButton type="button" className="card project-content-link" key={note.id} onClick={() => onOpen({ kind: "note", object_id: note.id, meeting_id: meeting.id })}><strong>{note.title || "Nota pessoal"}</strong><p>{note.body}</p></ActionButton>)}</div>
           <h4>Tarefas</h4><TaskList {...taskProps} tasks={projectTasks.filter((task) => task.session === meeting.id)} defaultSession={meeting.id} initialFilter="all"/>
         </div>
       </details>) : <p className="empty">Associa uma reunião a este projeto para consultar as suas decisões aqui.</p>}</div>
-      {standaloneNotes.length > 0 && <><h3>Notas sem reunião neste projeto</h3><div className="card-list">{standaloneNotes.map((note) => <button type="button" className="card project-content-link" key={note.id} onClick={() => onOpen({ kind: "note", object_id: note.id, meeting_id: note.session })}><strong>{note.title || "Nota pessoal"}</strong><p>{note.body}</p></button>)}</div></>}
+      {standaloneNotes.length > 0 && <><h3>Notas sem reunião neste projeto</h3><div className="card-list">{standaloneNotes.map((note) => <ActionButton type="button" className="card project-content-link" key={note.id} onClick={() => onOpen({ kind: "note", object_id: note.id, meeting_id: note.session })}><strong>{note.title || "Nota pessoal"}</strong><p>{note.body}</p></ActionButton>)}</div></>}
     </section>}
   </div>;
 }
 
 function TaskCreateButton({ open, onClick, formId = "new-task-form" }) {
-  return <button type="button" className="add-task-button" aria-label="Adicionar tarefa" title={open ? "Fechar formulário" : "Adicionar tarefa"} aria-expanded={open} aria-controls={formId} onClick={onClick}><span aria-hidden="true">+</span></button>;
+  return <ActionButton type="button" className="add-task-button" aria-label="Adicionar tarefa" title={open ? "Fechar formulário" : "Adicionar tarefa"} aria-expanded={open} aria-controls={formId} onClick={onClick}><span aria-hidden="true">+</span></ActionButton>;
 }
 
 // Recover a usable preference if a previous local order is missing or malformed.
@@ -306,6 +311,13 @@ function readTaskSectionOrder() {
     if (error instanceof SyntaxError) return [];
     throw error;
   }
+}
+
+// Keep the task detail panel usable while respecting the current window width.
+function clampTaskDetailWidth(width) {
+  const maximum = Math.max(240, Math.min(1200, window.innerWidth - 24));
+  const minimum = Math.min(360, maximum);
+  return Math.max(minimum, Math.min(maximum, Math.round(Number.isFinite(width) ? width : 720)));
 }
 
 // Measure rendered lines so wrapping also counts towards the ten-line preview.
@@ -333,7 +345,7 @@ function TaskDescription({ text, taskId }) {
     <div ref={paragraph} id={id} className={`task-description ${expanded ? "" : "is-clamped"}`}><div className="task-description-content">
       {taskId ? <GitLabCommentBody taskId={taskId} text={text} className="gitlab-description-body"/> : <MarkdownBody text={text}/>}
     </div></div>
-    {overflows && <button type="button" className="text-button" aria-expanded={expanded} aria-controls={id} onClick={() => setExpanded((value) => !value)}>{expanded ? "Ver menos" : "Ver mais"}</button>}
+    {overflows && <ActionButton type="button" className="text-button" aria-expanded={expanded} aria-controls={id} onClick={() => setExpanded((value) => !value)}>{expanded ? "Ver menos" : "Ver mais"}</ActionButton>}
   </div>;
 }
 
@@ -415,11 +427,11 @@ function GitLabTaskComment({ task, gitlabStatus, onError, disabled }) {
   }}><summary>Comentar no GitLab</summary>
     {open && <section className="gitlab-comment-history" aria-label="Comentários no GitLab" aria-busy={!readReason && loadingComments}>
       {readReason ? <p className="muted">{readReason}</p> : loadingComments ? <p role="status"><Spinner/> A carregar comentários…</p>
-        : commentsError ? <div role="alert"><p>{commentsError}</p><button type="button" className="text-button" onClick={() => setCommentsRevision((value) => value + 1)}>Tentar novamente</button></div>
+        : commentsError ? <div role="alert"><p>{commentsError}</p><ActionButton type="button" className="text-button" onClick={() => setCommentsRevision((value) => value + 1)}>Tentar novamente</ActionButton></div>
           : comments.length ? <ol>{comments.map((comment) => <li key={comment.id}>
             <div className="gitlab-comment-heading"><strong>{comment.author?.name || comment.author?.username || "Utilizador GitLab"}</strong>
               {comment.author?.username && <span>@{comment.author.username}</span>}
-              {comment.created_at && <time dateTime={comment.created_at}>{new Date(comment.created_at).toLocaleString("pt-PT")}</time>}
+              {comment.created_at && <time dateTime={comment.created_at}>{formatDateTime(comment.created_at)}</time>}
             </div><GitLabCommentBody taskId={task.id} text={comment.body}/>
           </li>)}</ol> : <p className="muted">Ainda não existem comentários no GitLab.</p>}
     </section>}
@@ -437,18 +449,38 @@ function GitLabTaskComment({ task, gitlabStatus, onError, disabled }) {
         event.preventDefault(); event.stopPropagation(); setDraggingFiles(false); addFiles(event.dataTransfer.files);
       }}>
         <MarkdownEditor aria-label={`Comentário para o GitLab: ${task.title}`} placeholder="Escreve um comentário, cola imagens (Ctrl+V) ou arrasta ficheiros para aqui…" rows={3} maxLength={100000} value={body} disabled={blocked} onPaste={pasteImages} onChange={(event) => { setBody(event.target.value); setResult(""); }}/>
-        <div className="comment-attachment-controls"><small>{draggingFiles ? "Larga os ficheiros para anexar" : "Cola imagens na caixa de comentário (Ctrl+V), arrasta ficheiros ou seleciona-os. Serão enviados ao carregar em Enviar."}</small><button type="button" className="text-button" disabled={blocked} onClick={() => fileInput.current?.click()}>Anexar ficheiros</button></div>
+        <div className="comment-attachment-controls"><small>{draggingFiles ? "Larga os ficheiros para anexar" : "Cola imagens na caixa de comentário (Ctrl+V), arrasta ficheiros ou seleciona-os. Serão enviados ao carregar em Enviar."}</small><ActionButton type="button" className="text-button" disabled={blocked} onClick={() => fileInput.current?.click()}>Anexar ficheiros</ActionButton></div>
         <input ref={fileInput} type="file" multiple hidden disabled={blocked} aria-label="Ficheiros para o comentário GitLab" onChange={(event) => { addFiles(event.target.files); event.target.value = ""; }}/>
-        {attachments.length > 0 && <ul className="comment-attachments" aria-label="Anexos do comentário">{attachments.map((attachment) => <li key={attachment.id}><span>{attachment.file.name}<small>{attachment.markdown ? "Upload confirmado" : "Por enviar"}</small></span><button type="button" className="text-button" aria-label={`Remover anexo ${attachment.file.name}`} disabled={blocked} onClick={() => { setAttachments((current) => current.filter((item) => item.id !== attachment.id)); setResult(""); }}>Remover</button></li>)}</ul>}
+        {attachments.length > 0 && <ul className="comment-attachments" aria-label="Anexos do comentário">{attachments.map((attachment) => <li key={attachment.id}><span>{attachment.file.name}<small>{attachment.markdown ? "Upload confirmado" : "Por enviar"}</small></span><ActionButton type="button" className="text-button" aria-label={`Remover anexo ${attachment.file.name}`} disabled={blocked} onClick={() => { setAttachments((current) => current.filter((item) => item.id !== attachment.id)); setResult(""); }}>Remover</ActionButton></li>)}</ul>}
       </div>
       {reason && <small>{reason}</small>}
-      <button type="submit" className="primary-action" disabled={blocked || (!body.trim() && !attachments.length)}>{sending && <Spinner/>}{sending ? "A enviar…" : "Enviar"}</button>
+      <ActionButton type="submit" className="primary-action" disabled={blocked || (!body.trim() && !attachments.length)}>{sending && <Spinner/>}{sending ? "A enviar…" : "Enviar"}</ActionButton>
       {result && <small role="status">{result}</small>}
     </form>
   </details>;
 }
 
 export function TaskList({ tasks, sections = [], showSections, refresh, onError, today, projects = [], tags = [], onOpenSource, targetId, targetKey, defaultSession = null, sessions = [], gitlabStatus, createOpen, onCreateOpenChange, initialFilter = "todo", compactCreate = false, settingsFilters = null, activeFilterCount = 0 }) {
+  const preferences = useTaskPreferences(onError);
+  const config = preferences.value || {};
+  const views = config.views || initialViews(sections);
+  const quickFilters = config.filters || DEFAULT_FILTERS;
+  const [newTags, setNewTags] = useState([]);
+  const [newMilestone, setNewMilestone] = useState("");
+  const [newDueAt, setNewDueAt] = useState(""), [newReminder, setNewReminder] = useState(15);
+  const [descriptionUploading, setDescriptionUploading] = useState(false);
+  const [activeCard, setActiveCard] = useState(null);
+  const [drawerWidth, setDrawerWidth] = useState(() => clampTaskDetailWidth(Number(localStorage.getItem("taskDetailWidth")) || 720));
+  const drawerResize = useRef(null);
+  // Persist only completed gestures and keyboard adjustments, never every pointer movement.
+  const saveDrawerWidth = (width) => {
+    const next = clampTaskDetailWidth(width);
+    setDrawerWidth(next);
+    try { localStorage.setItem("taskDetailWidth", String(next)); }
+    catch (error) { onError(`Não foi possível guardar a largura do painel: ${error.message}`); }
+  };
+  const board = useRef(null), scrollbar = useRef(null), boardSizer = useRef(null);
+  const [boardWidth, setBoardWidth] = useState(0);
   const localFormId = useId();
   const formId = today ? "today-new-task-form" : showSections ? "new-task-form" : `new-task-${localFormId}`;
   const [title, setTitle] = useState(""), [description, setDescription] = useState("");
@@ -470,24 +502,24 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
       .finally(() => { if (!cancelled) setMembersLoading(false); });
     return () => { cancelled = true; };
   }, [gitlabStatus?.enabled, gitlabStatus?.has_token, gitlabStatus?.project_id, membersRetry]);
-  const [sectionName, setSectionName] = useState(""), [columnTag, setColumnTag] = useState("");
   const [localCreateOpen, setLocalCreateOpen] = useState(false), [layout, setLayout] = useState(() => localStorage.getItem("taskLayout") || "list");
   // The Tarefas page controls creation from its global filter row; other usages stay local.
   const showCreate = createOpen ?? localCreateOpen;
+  const creationVisible = (!showSections && !compactCreate) || showCreate;
   const setShowCreate = onCreateOpenChange ?? setLocalCreateOpen;
   const [taskSearch, setTaskSearch] = useState(""), [taskOrder, setTaskOrder] = useState("default");
-  const [unassignedCollapsed, setUnassignedCollapsed] = useState(false), [dropTarget, setDropTarget] = useState(null);
-  const [sectionOrder, setSectionOrder] = useState(readTaskSectionOrder);
+  const [dropTarget, setDropTarget] = useState(null);
+  const [sectionOrder] = useState(readTaskSectionOrder);
   const draggedTask = useRef(null);
   const scrolledTarget = useRef(null);
   const boardDragEnded = useRef(0);
-  const [expandedCards, setExpandedCards] = useState([]);
   const [filter, setFilter] = useState(initialFilter), [editingTask, setEditingTask] = useState(null);
   const [milestones, setMilestones] = useState([]), [milestonesLoading, setMilestonesLoading] = useState(false);
   const [milestonesError, setMilestonesError] = useState(""), [milestonesRetry, setMilestonesRetry] = useState(0);
   // Fetch the live catalogue only while editing a linked task; ignore stale replies.
   useEffect(() => {
-    if (!editingTask?.gitlabLinked) return;
+    if (!creationVisible && !editingTask) return;
+    if (!gitlabStatus?.enabled || !gitlabStatus?.has_token) return;
     let cancelled = false;
     setMilestones([]); setMilestonesError(""); setMilestonesLoading(true);
     api("/gitlab/milestones/").then((items) => {
@@ -497,15 +529,14 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
       .catch((error) => { if (!cancelled) setMilestonesError(error.message); })
       .finally(() => { if (!cancelled) setMilestonesLoading(false); });
     return () => { cancelled = true; };
-  }, [editingTask?.id, editingTask?.gitlabLinked, milestonesRetry]);
+  }, [creationVisible, editingTask?.id, gitlabStatus?.enabled, gitlabStatus?.has_token, gitlabStatus?.project_id, milestonesRetry]);
   const draggedSection = useRef(null);
-  const orderedSections = [...sectionOrder.map((id) => sections.find((section) => section.id === id)).filter(Boolean), ...sections.filter((section) => !sectionOrder.includes(section.id))];
+  const orderedSections = config.views ? views : [...sectionOrder.map((id) => views.find((section) => section.id === id)).filter(Boolean), ...views.filter((section) => !sectionOrder.includes(section.id))];
   const [dueAt, setDueAt] = useState(""), [minutesBefore, setMinutesBefore] = useState(15), [busy, setBusy] = useState(null);
   const [selecting, setSelecting] = useState(false), [selectedIds, setSelectedIds] = useState([]), [bulkLabels, setBulkLabels] = useState([]);
   const [actionResult, setActionResult] = useState("");
   const [timeDuration, setTimeDuration] = useState("");
   const [estimateDuration, setEstimateDuration] = useState("");
-  const draftEstimateSeconds = editingTask ? (estimateDuration.trim() === editingTask.original.estimateDuration ? editingTask.original.estimateSeconds : parseGitLabDuration(estimateDuration)) : 0;
   const run = async (key, operation) => {
     if (busy) return false;
     setBusy(key);
@@ -515,37 +546,26 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
   };
   const createTask = async (event) => {
     event.preventDefault();
-    if (!title.trim()) return;
-    const saved = await run("new", () => api("/tasks/", { method: "POST", body: JSON.stringify({ title: title.trim(), description: description.trim(), ...newOwner, status: "todo", session: newSession ? Number(newSession) : null }) }));
-    if (saved) { setTitle(""); setDescription(""); setNewOwner({ owner: "self", owner_name: "", gitlab_assignee_id: null }); setShowCreate(false); }
-  };
-  // Persist section changes through the same API/refresh flow as task edits.
-  const createSection = async (event) => {
-    event.preventDefault();
-    if ((!sectionName.trim() && !columnTag) || busy) return;
-    const saved = await run("new-section", () => api("/task-sections/", {
-      method: "POST", body: JSON.stringify(columnTag ? { tag: Number(columnTag) } : { name: sectionName.trim() }),
-    }));
-    if (saved) { setSectionName(""); setColumnTag(""); }
+    if (!title.trim() || descriptionUploading) return;
+    const deadline = newDueAt ? new Date(newDueAt) : null;
+    if (deadline && Number.isNaN(deadline.getTime())) { onError("Indica uma data limite válida."); return; }
+    const saved = await run("new", () => api("/tasks/", { method: "POST", body: JSON.stringify({ title: title.trim(), description: description.trim(), tags: newTags, ...newOwner, status: "todo", session: newSession ? Number(newSession) : null,
+      ...(newMilestone ? { milestone_id: Number(newMilestone) } : {}), ...(deadline ? { due_at: deadline.toISOString(), reminder_offset_minutes: Number(newReminder) } : {}) }) }));
+    if (saved) { setTitle(""); setDescription(""); setNewTags([]); setNewMilestone(""); setNewDueAt(""); setNewReminder(15); setNewOwner({ owner: "self", owner_name: "", gitlab_assignee_id: null }); setShowCreate(false); }
   };
   const toggleSection = (section) => {
-    if (section.id === "done") return;
-    if (section.id === null) { setUnassignedCollapsed((value) => !value); return; }
-    return run(`section-${section.id}`, () => api(`/task-sections/${section.id}/`, {
-      method: "PATCH", body: JSON.stringify({ collapsed: !section.collapsed }),
-    }));
+    return preferences.save({ ...config, views: orderedSections.map((view) => view.id === section.id ? { ...view, collapsed: !view.collapsed } : view) });
   };
   // Reordering headings changes only presentation, never task label memberships.
   const reorderSections = (event, destination) => {
     event.preventDefault(); event.stopPropagation(); setDropTarget(null);
     const source = draggedSection.current; draggedSection.current = null;
-    if (busy || destination.tag == null || source === destination.id) return;
+    if (busy || source === destination.id) return;
     const next = orderedSections.map((section) => section.id);
     const from = next.indexOf(source), to = next.indexOf(destination.id);
     if (from < 0 || to < 0) return;
     next.splice(to, 0, next.splice(from, 1)[0]);
-    try { localStorage.setItem("taskSectionOrder", JSON.stringify(next)); setSectionOrder(next); }
-    catch (error) { onError(`Não foi possível guardar a ordem dos separadores: ${error.message}`); }
+    preferences.save({ ...config, views: next.map((id) => views.find((view) => view.id === id)) });
   };
   // Dropping on the whole section also supports empty and collapsed groups.
   const moveTask = async (event, destination) => {
@@ -553,11 +573,15 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
     const dragged = draggedTask.current; draggedTask.current = null;
     const task = tasks.find((item) => item.id === dragged?.id);
     if (!task || busy) return;
-    if (destination.id === "done") {
+    if (destination.status === "done" && destination.kind !== "label" && !destination.include?.length && !destination.exclude?.length) {
       await run(`move-${task.id}`, () => api(`/tasks/${task.id}/complete/`, { method: "POST" })); return;
     }
-    const changes = { tags: moveTaskLabels(task, dragged.tag, destination.tag) };
-    if (dragged.done) changes.status = "todo";
+    const changes = { tags: moveTaskLabels(task, dragged.tag, destination.kind === "label" ? destination.tag : null) };
+    changes.tags = [...new Set([...changes.tags, ...(destination.include || [])])].filter((id) => !(destination.exclude || []).includes(id));
+    if (destination.kind === "unassigned") changes.tags = changes.tags.filter((id) => !views.some((view) => view.kind === "label" && view.tag === id));
+    if (destination.status === "open" && task.status === "done") changes.status = "todo";
+    if (destination.status === "done") changes.status = "done";
+    if (destination.owner && destination.owner !== "all") { onError("Altera o responsável na edição da tarefa para a mover para esta vista."); return; }
     await run(`move-${task.id}`, () => api(`/tasks/${task.id}/`, { method: "PATCH", body: JSON.stringify(changes) }));
   };
   // Snapshot the editable values so background refreshes do not turn untouched fields into edits.
@@ -572,15 +596,15 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
     const initialMinutes = task.reminder_minutes_before ?? 15;
     setEditingTask({ id: task.id, title: task.title, description: task.description || "", owner: task.owner, owner_name: task.owner_name || "",
       gitlab_assignee_id: task.gitlab_assignee_id ?? null,
-      gitlabLinked: Boolean(task.gitlab), milestone_id: task.gitlab?.milestone?.id ?? null,
+      gitlabLinked: Boolean(task.gitlab), milestone_id: (task.milestone || task.gitlab?.milestone)?.id ?? null,
       tags: [...(task.tags || [])], session: task.session ?? null,
-      original: { owner: task.owner, gitlab_assignee_id: task.gitlab_assignee_id ?? null, milestone_id: task.gitlab?.milestone?.id ?? null, dueAt: initialDueAt, minutesBefore: initialMinutes, estimateDuration: initialEstimate, estimateSeconds: task.estimate_seconds || 0, tags: [...(task.tags || [])], session: task.session ?? null } });
+      original: { owner: task.owner, gitlab_assignee_id: task.gitlab_assignee_id ?? null, milestone_id: (task.milestone || task.gitlab?.milestone)?.id ?? null, dueAt: initialDueAt, minutesBefore: initialMinutes, estimateDuration: initialEstimate, estimateSeconds: task.estimate_seconds || 0, tags: [...(task.tags || [])], session: task.session ?? null } });
     setDueAt(initialDueAt); setMinutesBefore(initialMinutes);
     setEstimateDuration(initialEstimate); setTimeDuration("");
   };
   // Commit every draft field together; the API validates and saves the edit atomically.
   const saveTask = async () => {
-    if (busy || !editingTask?.title.trim()) return;
+    if (busy || descriptionUploading || !editingTask?.title.trim()) return;
     const original = editingTask.original;
     const changes = { title: editingTask.title.trim(), description: editingTask.description.trim() };
     // Only an explicit owner selection replaces a GitLab issue's full assignee list.
@@ -588,16 +612,14 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
       Object.assign(changes, { owner: editingTask.owner, owner_name: editingTask.owner === "other" ? editingTask.owner_name.trim() : "",
         gitlab_assignee_id: editingTask.gitlab_assignee_id });
     }
-    let estimate = original.estimateSeconds;
     if (estimateDuration.trim() !== original.estimateDuration) {
-      estimate = parseGitLabDuration(estimateDuration);
+      const estimate = parseGitLabDuration(estimateDuration);
       if (estimate === null) { onError("Indica uma estimativa válida, como 1w ou 1h 30m, em minutos inteiros positivos."); return; }
       changes.estimate_seconds = estimate;
     }
     if (timeDuration.trim()) {
       const duration = parseGitLabDuration(timeDuration);
       if (duration === null) { onError("Indica um tempo válido, como 1h 30m, em minutos inteiros positivos."); return; }
-      if (!estimate) { onError("Define uma estimativa antes de registar tempo."); return; }
       changes.time_entry = { duration_seconds: duration };
     }
     if (dueAt !== original.dueAt || Number(minutesBefore) !== original.minutesBefore) {
@@ -608,7 +630,7 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
       changes.reminder_offset_minutes = Number(minutesBefore);
     }
     if (editingTask.session !== original.session) changes.session = editingTask.session;
-    if (editingTask.gitlabLinked && editingTask.milestone_id !== original.milestone_id) changes.milestone_id = editingTask.milestone_id;
+    if (editingTask.milestone_id !== original.milestone_id) changes.milestone_id = editingTask.milestone_id;
     if ([...editingTask.tags].sort((a, b) => a - b).join(",") !== [...original.tags].sort((a, b) => a - b).join(",")) changes.tags = editingTask.tags;
     const saved = await run(`edit-${editingTask.id}`, async () => {
       await api(`/tasks/${editingTask.id}/`, { method: "PATCH", body: JSON.stringify(changes) });
@@ -630,7 +652,10 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
     if (task.gitlab_assignee_id && !ownerOptions.has(`gitlab:${task.gitlab_assignee_id}`)) ownerOptions.set(`gitlab:${task.gitlab_assignee_id}`, task.owner_name || `#${task.gitlab_assignee_id}`);
     if (task.owner === "other" && !task.gitlab_assignee_id && !task.gitlab && task.owner_name) ownerOptions.set(`name:${task.owner_name}`, task.owner_name);
   }
-  const visible = tasks.filter((task) => {
+  const activeQuickFilter = quickFilters.find((item) => item.id === filter);
+  const baseVisible = tasks.filter((task) => {
+    if ((config.excludedTags || []).some((id) => task.tags?.includes(id))) return false;
+    if (activeQuickFilter?.status === "done" && task.status !== "done") return false;
     if (ownerFilter === "self" && task.owner !== "self") return false;
     if (ownerFilter === "none" && task.owner !== "unknown") return false;
     if (ownerFilter.startsWith("gitlab:")) {
@@ -639,18 +664,19 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
     }
     if (ownerFilter.startsWith("name:") && (task.gitlab || task.gitlab_assignee_id || task.owner !== "other" || task.owner_name !== ownerFilter.slice(5))) return false;
     if (searchTerm && !`${task.title}\n${task.description || ""}`.toLocaleLowerCase("pt-PT").includes(searchTerm)) return false;
-    if (filter === "all") return true;
-    if (filter === "done") return task.status === "done";
-    if (filter === "mine") return task.owner === "self" && !["done", "cancelled"].includes(task.status);
-    if (filter === "others") return task.owner === "other" && !["done", "cancelled"].includes(task.status);
-    return !["done", "cancelled"].includes(task.status);
+    return matchesView(task, { ...activeQuickFilter, status: "all" });
   }).sort((left, right) => compareTasks(left, right, taskOrder));
+  const visible = showSections && !today
+    ? baseVisible.filter((task) => orderedSections.some((view) => matchesView(task, view, views)))
+    : baseVisible.filter((task) => matchesView(task, activeQuickFilter || {}));
   // IDs are unique even when a task appears in several label views. Hidden
   // selections never participate after a filter change or a background refresh.
   const selectedTasks = visible.filter((task) => selectedIds.includes(task.id));
   const selectedTaskIds = selectedTasks.map((task) => task.id);
-  const compatibleLabels = tags.filter((tag) => selectedTasks.every((task) => !task.gitlab || task.gitlab.available_tag_ids.includes(tag.id) || task.tags?.includes(tag.id)));
+  const compatibleLabels = tags.filter((tag) => selectedTasks.some((task) => task.tags?.includes(tag.id)) || selectedTasks.every((task) => !task.gitlab || task.gitlab.available_tag_ids.includes(tag.id)));
   const applicableLabels = bulkLabels.filter((id) => compatibleLabels.some((tag) => tag.id === id));
+  const addableLabels = applicableLabels.filter((id) => selectedTasks.every((task) => !task.gitlab || task.tags?.includes(id) || task.gitlab.available_tag_ids.includes(id)));
+  const removableLabels = applicableLabels.filter((id) => selectedTasks.some((task) => task.tags?.includes(id)));
   const selectableKey = visible.map((task) => task.id).sort((a, b) => a - b).join(",");
   useEffect(() => {
     const allowed = new Set(selectableKey ? selectableKey.split(",").map(Number) : []);
@@ -661,7 +687,8 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
   };
   // One transaction applies the batch; deletion only hides linked GitLab tasks.
   const applyBulk = async (action) => {
-    if (busy || !selectedTaskIds.length || (action === "add_labels" && !applicableLabels.length)) return;
+    const labelIds = action === "remove_labels" ? removableLabels : addableLabels;
+    if (busy || !selectedTaskIds.length || (["add_labels", "remove_labels"].includes(action) && !labelIds.length)) return;
     const openCount = selectedTasks.filter((task) => task.status !== "done").length;
     if (action === "close" && (!openCount || !window.confirm(`Fechar ${openCount} tarefa(s) selecionada(s)? Os lembretes serão cancelados e as labels de progresso serão removidas. As alterações GitLab serão sincronizadas automaticamente quando a escrita estiver ativa.`))) return;
     if (action === "delete") {
@@ -675,7 +702,7 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
     setActionResult("");
     const saved = await run("bulk", async () => {
       const response = await api("/tasks/bulk/", { method: "POST", body: JSON.stringify({
-        task_ids: selectedTaskIds, action, ...(action === "add_labels" ? { tag_ids: applicableLabels } : {}),
+        task_ids: selectedTaskIds, action, ...(["add_labels", "remove_labels"].includes(action) ? { tag_ids: labelIds } : {}),
       }) });
       setActionResult(action === "delete"
         ? [response.deleted && `${response.deleted} tarefa(s) eliminadas`, response.hidden && `${response.hidden} tarefa(s) ocultadas nesta app`].filter(Boolean).join(" · ") + "."
@@ -706,6 +733,23 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
       setActionResult(`Ticket #${saved.gitlab.issue_iid} criado no GitLab.`);
     });
   };
+  useLayoutEffect(() => {
+    if (!board.current) return;
+    const measure = () => {
+      setBoardWidth(board.current?.scrollWidth || 0);
+      if (scrollbar.current && board.current) {
+        const rect = board.current.getBoundingClientRect();
+        scrollbar.current.style.left = `${Math.max(0, rect.left)}px`;
+        scrollbar.current.style.width = `${Math.min(rect.width, window.innerWidth - rect.left)}px`;
+      }
+    };
+    const observer = new ResizeObserver(measure);
+    observer.observe(board.current);
+    window.addEventListener("resize", measure);
+    for (const child of board.current.children) observer.observe(child);
+    measure(); return () => { observer.disconnect(); window.removeEventListener("resize", measure); };
+  }, [layout, views.length, tasks.length]);
+  useEffect(() => { if (targetId && layout === "board") setActiveCard({ key: `target-${targetId}`, id: targetId, column: null }); }, [targetId, targetKey, layout]);
   // Targets override filters and folded groups so notification navigation is visible.
   useEffect(() => { if (targetId) { setFilter("all"); setTaskSearch(""); setOwnerFilter("all"); } }, [targetId, targetKey]);
   // A source click scrolls once after the target is visible; polling must not pull the user back.
@@ -728,10 +772,10 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
         // Reuse the full task UI inside an expandable card without duplicating actions.
         if (showSections && !today && layout === "board" && !boardDetail) {
           const cardKey = `${task.id}-${column?.id ?? "unassigned"}`;
-          const expanded = expandedCards.includes(cardKey) || isEditing;
+          const expanded = activeCard?.key === cardKey;
           const toggle = () => {
-            if (isEditing || Date.now() - boardDragEnded.current < 250) return;
-            setExpandedCards((current) => current.includes(cardKey) ? current.filter((key) => key !== cardKey) : [...current, cardKey]);
+            if (editingTask || descriptionUploading || Date.now() - boardDragEnded.current < 250) return;
+            setActiveCard((current) => current?.key === cardKey ? null : { key: cardKey, id: task.id, column });
           };
           return <article id={`task-${task.id}-column-${column?.id ?? "unassigned"}`} data-task-id={task.id}
             className={`card task task-board-card ${expanded ? "is-expanded" : ""} ${targetId === task.id ? "highlighted-segment" : ""}`} key={task.id}
@@ -740,7 +784,7 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
             onDragStart={(event) => {
               if (event.target !== event.currentTarget) return;
               if (busy || expanded) { event.preventDefault(); return; }
-              draggedTask.current = { id: task.id, tag: column?.tag ?? null, done: column?.id === "done" };
+              draggedTask.current = { id: task.id, tag: column?.kind === "label" ? column.tag : null, done: column?.status === "done" };
               event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/plain", String(task.id));
             }}
             onDragEnd={() => { boardDragEnded.current = Date.now(); draggedTask.current = null; setDropTarget(null); }}>
@@ -749,65 +793,65 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
               onDragStart={(event) => { event.preventDefault(); event.stopPropagation(); }}
               onChange={(event) => { const checked = event.target.checked; setSelectedIds((current) => checked ? [...new Set([...current, task.id])] : current.filter((id) => id !== task.id)); }}/>
             }
-            <h3><button type="button" className="task-board-toggle" aria-expanded={expanded} aria-controls={`task-details-${cardKey}`} disabled={isEditing} onClick={toggle}>{task.title}</button></h3>
-            {expanded && <div id={`task-details-${cardKey}`} className="task-board-details">{renderTask(task, column, true)}</div>}
+            <h3><ActionButton type="button" className="task-board-toggle" aria-expanded={expanded} aria-controls={expanded ? "task-board-detail" : undefined} disabled={Boolean(editingTask) || descriptionUploading} onClick={toggle}>{task.title}</ActionButton></h3>
+            <div className="task-board-summary"><div className="task-labels" hidden={isEditing}>{tags.filter((tag) => task.tags?.includes(tag.id)).map((tag) => <span className="label-chip" key={tag.id}><i style={{ backgroundColor: tag.color || "#6699cc" }}/>{tag.name}<ActionButton type="button" className="tag-remove" disabled={Boolean(busy)} aria-label={`Remover etiqueta ${tag.name}`} onClick={() => run(`tag-${task.id}`, () => api(`/tasks/${task.id}/`, { method: "PATCH", body: JSON.stringify({ tags: task.tags.filter((id) => id !== tag.id) }) }))}>{busy === `tag-${task.id}` ? <Spinner/> : "×"}</ActionButton></span>)}</div><small>{task.estimate_seconds > 0 && <span>Estimativa: {formatTrackedTime(task.estimate_seconds)} · </span>}{task.due_at && <span>Prazo: {formatDateTime(task.due_at)} · </span>}{(task.milestone || task.gitlab?.milestone) && <span>Milestone: {(task.milestone || task.gitlab?.milestone).title}</span>}</small></div>
           </article>;
         }
         return <article id={boardDetail ? undefined : column ? `task-${task.id}-column-${column.id ?? "unassigned"}` : `task-${task.id}`} data-task-id={boardDetail ? undefined : task.id} className={`card task ${alertClass} ${targetId === task.id ? "highlighted-segment" : ""}`} key={task.id}>
         {selecting && !boardDetail && <input type="checkbox" className="task-selection" aria-label={`Selecionar tarefa ${task.title}`} checked={selectedTaskIds.includes(task.id)} disabled={Boolean(busy)} onChange={(event) => setSelectedIds((current) => event.target.checked ? [...new Set([...current, task.id])] : current.filter((id) => id !== task.id))}/>}
-        {showSections && <button type="button" className="task-drag-handle" aria-label={`Arrastar tarefa ${task.title}`} title="Arrastar para outra vista de etiqueta" disabled={Boolean(busy) || isEditing} draggable={!busy && !isEditing}
-          onDragStart={(event) => { draggedTask.current = { id: task.id, tag: column?.tag ?? null, done: column?.id === "done" }; event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/plain", String(task.id)); }}
-          onDragEnd={() => { draggedTask.current = null; setDropTarget(null); }}>⠿</button>}
+        {showSections && <ActionButton type="button" className="task-drag-handle" aria-label={`Arrastar tarefa ${task.title}`} title="Arrastar para outra vista de etiqueta" disabled={Boolean(busy) || isEditing} draggable={!busy && !isEditing}
+          onDragStart={(event) => { draggedTask.current = { id: task.id, tag: column?.kind === "label" ? column.tag : null, done: column?.status === "done" }; event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/plain", String(task.id)); }}
+          onDragEnd={() => { draggedTask.current = null; setDropTarget(null); }}>⠿</ActionButton>}
         {(overdue || reminderFired) && <span className="task-alert" title={overdue ? "Prazo ultrapassado" : "Lembrete emitido"}>!</span>}
-        <button className={`check ${task.status === "done" ? "done" : ""}`} title={task.status === "done" ? "Reabrir tarefa" : "Concluir tarefa"} disabled={busy === `status-${task.id}`} onClick={() => run(`status-${task.id}`, () => api(`/tasks/${task.id}/${task.status === "done" ? "reopen" : "complete"}/`, { method: "POST" }))}>✓</button>
+        <ActionButton type="button" className={`check ${task.status === "done" ? "done" : ""}`} title={task.status === "done" ? "Reabrir tarefa" : "Concluir tarefa"} aria-label={task.status === "done" ? "Reabrir tarefa" : "Concluir tarefa"} aria-pressed={task.status === "done"} disabled={busy === `status-${task.id}`} onClick={() => run(`status-${task.id}`, () => api(`/tasks/${task.id}/${task.status === "done" ? "reopen" : "complete"}/`, { method: "POST" }))}>{busy === `status-${task.id}` ? <Spinner/> : <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="m3 8 3.2 3.2L13 4.5"/></svg>}</ActionButton>
         <div className="task-body">
           <div className="task-card-header">
 
             {isEditing ? <input className="task-title-input" disabled={Boolean(busy)} value={editingTask.title} onChange={(event) => setEditingTask({ ...editingTask, title: event.target.value })}/> : <h3>{task.title}</h3>}
-            <div className="item-actions">{task.gitlab && <button type="button" className="gitlab-origin" title="Abrir tarefa no GitLab" onClick={() => {
+            <div className="item-actions">{task.gitlab && <ActionButton type="button" className="gitlab-origin" title="Abrir tarefa no GitLab" onClick={() => {
               if (window.notetaker?.openGitLab) window.notetaker.openGitLab(task.gitlab.web_url).catch((error) => onError(error.message));
               else window.open(task.gitlab.web_url, "_blank", "noopener,noreferrer");
-            }}><GitLabIcon/></button>}{!task.gitlab && <button type="button" className="gitlab-publish" aria-label="Enviar ticket para o GitLab"
+            }}><GitLabIcon/></ActionButton>}{!task.gitlab && <ActionButton type="button" className="gitlab-publish" aria-label="Enviar ticket para o GitLab"
               title={publishDisabledReason(task) || "Enviar ticket para o GitLab"} disabled={Boolean(busy) || Boolean(publishDisabledReason(task))}
-              onClick={() => publishLocalTask(task)}>{busy === `publish-${task.id}` ? <Spinner/> : <LocalToGitLabIcon/>}</button>} {isEditing ? <><button className="text-button" onClick={saveTask} disabled={!editingTask.title.trim() || Boolean(busy)}>{busy === `edit-${task.id}` && <Spinner/>}Concluir</button><button className="text-button secondary-text" disabled={Boolean(busy)} onClick={() => setEditingTask(null)}>Cancelar</button></> : <><button className="text-button" disabled={Boolean(busy)} onClick={() => beginTaskEdit(task)}>Editar</button><button className="text-button danger" onClick={() => deleteTask(task)} disabled={busy === `delete-${task.id}`}>{busy === `delete-${task.id}` && <Spinner/>}{task.gitlab ? "Ocultar nesta app" : "Eliminar"}</button></>}</div>
+              onClick={() => publishLocalTask(task)}>{busy === `publish-${task.id}` ? <Spinner/> : <LocalToGitLabIcon/>}</ActionButton>} {isEditing ? <><ActionButton className="text-button" onClick={saveTask} disabled={!editingTask.title.trim() || Boolean(busy) || descriptionUploading}>{busy === `edit-${task.id}` && <Spinner/>}Concluir</ActionButton><ActionButton className="text-button secondary-text" disabled={Boolean(busy) || descriptionUploading} onClick={() => setEditingTask(null)}>Cancelar</ActionButton></> : <><ActionButton className="text-button" disabled={Boolean(busy)} onClick={() => beginTaskEdit(task)}>Editar</ActionButton><ActionButton className="text-button danger" onClick={() => deleteTask(task)} disabled={busy === `delete-${task.id}`}>{busy === `delete-${task.id}` && <Spinner/>}{task.gitlab ? "Ocultar nesta app" : "Eliminar"}</ActionButton></>}</div>
           </div>
-          {isEditing ? <MarkdownEditor textareaClassName="task-description-input" aria-label="Descrição da tarefa" disabled={Boolean(busy)} value={editingTask.description} onChange={(event) => setEditingTask({ ...editingTask, description: event.target.value })} placeholder="Descrição (opcional)"/> : task.description && <TaskDescription text={task.description} taskId={task.gitlab ? task.id : null}/>}
+          {isEditing ? <MarkdownEditor taskId={task.id} onError={onError} onUploadingChange={setDescriptionUploading} textareaClassName="task-description-input" aria-label="Descrição da tarefa" disabled={Boolean(busy)} value={editingTask.description} onChange={(event) => setEditingTask((current) => ({ ...current, description: event.target.value }))} placeholder="Descrição (opcional)"/> : task.description && <TaskDescription text={task.description} taskId={task.id}/>}
 
           
-          <div className="task-labels">{tags.filter((tag) => task.tags?.includes(tag.id)).map((tag) => <span className="label-chip" key={tag.id}><i style={{ backgroundColor: tag.color || "#6699cc" }}/>{tag.name}</span>)}</div>
-          {task.gitlab?.pending && <small className="sync-pending">Alterações locais pendentes de envio</small>}
+          <div className="task-labels" hidden={isEditing}>{tags.filter((tag) => task.tags?.includes(tag.id)).map((tag) => <span className="label-chip" key={tag.id}><i style={{ backgroundColor: tag.color || "#6699cc" }}/>{tag.name}<ActionButton type="button" className="tag-remove" aria-label={`Remover etiqueta ${tag.name}`} disabled={Boolean(busy) || isEditing} onClick={() => run(`tag-${task.id}`, () => api(`/tasks/${task.id}/`, { method: "PATCH", body: JSON.stringify({ tags: task.tags.filter((id) => id !== tag.id) }) }))}>{busy === `tag-${task.id}` ? <Spinner/> : "×"}</ActionButton></span>)}</div>
+          {gitlabStatus?.read_only === false && task.gitlab?.pending && <small className="sync-pending">Alterações locais pendentes de envio</small>}
           {task.gitlab && !isEditing && <GitLabTaskComment task={task} gitlabStatus={gitlabStatus} onError={onError} disabled={Boolean(busy)}/>}
           {task.gitlab && Object.keys(task.gitlab.conflicts).length > 0 && <div className="sync-conflict" role="alert"><strong>Conflito com o GitLab</strong><p>{Object.keys(task.gitlab.conflicts).join(", ")}</p>
             {Object.entries(task.gitlab.conflicts).map(([field, values]) => <div className="conflict-values" key={field}><strong>{{ title: "Título", description: "Descrição", estimate_seconds: "Estimativa (segundos)", start_date: "Data de início", due_date: "Data limite", milestone_id: "Milestone", state: "Estado", assignees: "Responsável" }[field] || field}</strong><p>Na app: {formatTaskConflict(field, values.local)}</p><p>No GitLab: {formatTaskConflict(field, values.remote)}</p></div>)}
-            <button disabled={Boolean(busy)} onClick={() => run(`resolve-${task.id}`, () => api(`/tasks/${task.id}/resolve/`, { method: "POST", body: JSON.stringify({ choice: "local" }) }))}>Manter alterações locais</button>
-            <button disabled={Boolean(busy)} onClick={() => run(`resolve-${task.id}`, () => api(`/tasks/${task.id}/resolve/`, { method: "POST", body: JSON.stringify({ choice: "remote" }) }))}>Usar versão GitLab</button></div>}
+            <ActionButton disabled={Boolean(busy)} onClick={() => run(`resolve-${task.id}`, () => api(`/tasks/${task.id}/resolve/`, { method: "POST", body: JSON.stringify({ choice: "local" }) }))}>Manter alterações locais</ActionButton>
+            <ActionButton disabled={Boolean(busy)} onClick={() => run(`resolve-${task.id}`, () => api(`/tasks/${task.id}/resolve/`, { method: "POST", body: JSON.stringify({ choice: "remote" }) }))}>Usar versão GitLab</ActionButton></div>}
           <div className={`task-meta ${isEditing ? "editing" : ""}`}>
             <span className="task-time-total">Estimativa: {task.estimate_seconds ? formatTrackedTime(task.estimate_seconds) : "Por definir"}</span>
             <span className="task-time-total">Tempo: {formatTrackedTime(task.time_tracking?.total_seconds)}</span>
-            {task.gitlab && task.time_tracking?.pending_seconds > 0 && <small className="task-time-pending">{formatTrackedTime(task.time_tracking.pending_seconds)} pendentes de envio</small>}
+            {gitlabStatus?.read_only === false && task.gitlab && task.time_tracking?.pending_seconds > 0 && <small className="task-time-pending">{formatTrackedTime(task.time_tracking.pending_seconds)} pendentes de envio</small>}
             {task.time_tracking?.uncertain_seconds > 0 && <small className="task-time-uncertain" role="alert">Envio de {formatTrackedTime(task.time_tracking.uncertain_seconds)} por confirmar. Verifica o GitLab.</small>}
           </div>
           <div className={`task-meta task-details ${isEditing ? "editing" : ""}`}>
             {!isEditing && <span>{task.gitlab?.assignees?.length ? task.gitlab.assignees.map((person) => person.name).join(", ") : task.owner === "self" ? "Eu" : task.owner_name || "Sem responsável"}</span>}
-            {!isEditing && <span>· Criada a {new Date(task.created_at).toLocaleString()} {task.creation_source === "gitlab" ? "no GitLab" : task.creation_source === "system" ? "pelo Sistema" : "por ti"}</span>}
-            {task.due_at && <span>· Limite: {new Date(task.due_at).toLocaleString()}</span>}
+            {!isEditing && <span>· Criada a {formatDateTime(task.created_at)} {task.creation_source === "gitlab" ? "no GitLab" : task.creation_source === "system" ? "pelo Sistema" : "por ti"}</span>}
+            {task.due_at && <span>· Limite: {formatDateTime(task.due_at)}</span>}
             {task.gitlab?.start_date && <span>· Início: {formatCalendarDate(task.gitlab.start_date)}</span>}
-            {task.gitlab?.milestone && <span>· Milestone: {task.gitlab.milestone.title}</span>}
+            {(task.milestone || task.gitlab?.milestone) && <span>· Milestone: {(task.milestone || task.gitlab?.milestone).title}</span>}
             {task.gitlab?.error && <span className="warning" role="alert">{task.gitlab.error}</span>}
-            {task.reminder_at && <span>· Lembrete: {new Date(task.reminder_at).toLocaleString()}</span>}
+            {task.reminder_at && <span>· Lembrete: {formatDateTime(task.reminder_at)}</span>}
             {task.due_is_ambiguous && <span className="warning">Data por confirmar</span>}
           </div>
-            {(task.evidence || task.source_segment || task.session) && <ReferenceInfo>{task.evidence && <span className="reference-text">{task.evidence}</span>}{(task.source_segment || task.session) && <button type="button" className="text-button" onClick={() => onOpenSource?.({ kind: "segment", meeting_id: task.source_meeting_id || task.session, segment_id: task.source_segment })}>Ver na reunião{task.source_start_ms != null ? ` · ${formatTranscriptTime(task.source_start_ms)}` : ""}</button>}</ReferenceInfo>}
+            {(task.evidence || task.source_segment || task.session) && <ReferenceInfo>{task.evidence && <span className="reference-text">{task.evidence}</span>}{(task.source_segment || task.session) && <ActionButton type="button" className="text-button" onClick={() => onOpenSource?.({ kind: "segment", meeting_id: task.source_meeting_id || task.session, segment_id: task.source_segment })}>Ver na reunião{task.source_start_ms != null ? ` · ${formatTranscriptTime(task.source_start_ms)}` : ""}</ActionButton>}</ReferenceInfo>}
           {isEditing && <fieldset className="task-edit-fields" disabled={Boolean(busy) || Boolean(task.gitlab && (!task.gitlab.active || task.gitlab.hidden))}>
             <div className="task-edit-organization-row">
               <TaskOwnerPicker value={editingTask} gitlabLinked={Boolean(task.gitlab)} onChange={(changes) => setEditingTask((current) => ({ ...current, ...changes }))} members={members} disabled={Boolean(busy) || Boolean(task.gitlab && (!task.gitlab.active || task.gitlab.hidden || !gitlabStatus?.enabled || !gitlabStatus?.has_token || membersLoading || membersError))}/>
-              {task.gitlab && <label className="milestone-field">Milestone<Select aria-label="Milestone da tarefa" value={editingTask.milestone_id ?? ""} disabled={milestonesLoading || Boolean(milestonesError)} onChange={(event) => setEditingTask((current) => ({ ...current, milestone_id: event.target.value ? Number(event.target.value) : null }))}>
+              {<label className="milestone-field">Milestone<Select aria-label="Milestone da tarefa" value={editingTask.milestone_id ?? ""} disabled={milestonesLoading || Boolean(milestonesError) || !gitlabStatus?.enabled || !gitlabStatus?.has_token} onChange={(event) => setEditingTask((current) => ({ ...current, milestone_id: event.target.value ? Number(event.target.value) : null }))}>
                 <option value="">{milestonesLoading ? "A consultar milestones…" : milestonesError ? "Erro ao consultar milestones" : "Sem milestone"}</option>
-                {editingTask.milestone_id && !milestones.some((item) => item.id === editingTask.milestone_id) && <option value={editingTask.milestone_id}>{task.gitlab.milestone?.title || `#${editingTask.milestone_id}`}</option>}
+                {editingTask.milestone_id && !milestones.some((item) => item.id === editingTask.milestone_id) && <option value={editingTask.milestone_id}>{(task.milestone || task.gitlab?.milestone)?.title || `#${editingTask.milestone_id}`}</option>}
                 {milestones.map((item) => <option key={item.id} value={item.id}>{item.title}{item.state === "closed" ? " (fechada)" : ""}</option>)}
               </Select>
                 {milestonesLoading ? <small role="status">A consultar milestones…</small> : milestonesError ? <small className="field-error" role="alert">{milestonesError}</small> : !milestones.length && <small role="status">O GitLab não devolveu milestones disponíveis para este projeto.</small>}
-                {!milestonesLoading && (milestonesError || !milestones.length) && <button type="button" className="text-button" onClick={() => setMilestonesRetry((value) => value + 1)}>Tentar novamente</button>}
+                {!milestonesLoading && (milestonesError || !milestones.length) && <ActionButton type="button" className="text-button" onClick={() => setMilestonesRetry((value) => value + 1)}>Tentar novamente</ActionButton>}
               </label>}
               <OrganizationFields item={editingTask} allowProject={false} showTags sessions={sessions} projects={projects}
                 tags={task.gitlab ? tags.filter((tag) => task.gitlab.available_tag_ids.includes(tag.id) || task.tags?.includes(tag.id)) : tags}
@@ -815,7 +859,7 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
             </div>
             <div className="task-edit-schedule-row">
               <div className="schedule-editor" role="group" aria-label="Data limite e lembrete">
-                <label>Data limite<input type="datetime-local" value={dueAt} disabled={Boolean(busy)} onChange={(event) => setDueAt(event.target.value)}/></label>
+                <label>Data limite<DateTimePicker value={dueAt} disabled={Boolean(busy)} onChange={(event) => setDueAt(event.target.value)}/></label>
                 <label>Lembrete<Select value={minutesBefore} disabled={Boolean(busy)} onChange={(event) => setMinutesBefore(event.target.value)}>{REMINDER_OPTIONS.map(([value, label]) => <option value={value} key={value}>{label}</option>)}</Select></label>
               </div>
               <div className="task-time-fields">
@@ -823,8 +867,7 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
                   <label>Estimativa<input type="text" aria-label="Duração estimada" maxLength={256} value={estimateDuration} disabled={Boolean(busy)} onChange={(event) => setEstimateDuration(event.target.value)} placeholder="Ex.: 1w ou 1h 30m"/></label>
                 </div>
                 <div className="task-time-editor" role="group" aria-label="Registar tempo">
-                  <label>Registar tempo<input type="text" aria-label="Duração a registar" maxLength={256} value={timeDuration} disabled={Boolean(busy) || !draftEstimateSeconds} onChange={(event) => setTimeDuration(event.target.value)} placeholder="Ex.: 1h 30m"/></label>
-                  {!draftEstimateSeconds && <small>Define uma estimativa antes de registar tempo.</small>}
+                  <label>Registar tempo<input type="text" aria-label="Duração a registar" maxLength={256} value={timeDuration} disabled={Boolean(busy)} onChange={(event) => setTimeDuration(event.target.value)} placeholder="Ex.: 1h 30m"/></label>
                 </div>
               </div>
             </div>
@@ -832,7 +875,7 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
         </div>
       </article>;
   };
-  const groups = [{ id: null, tag: null, name: "Sem etiqueta de vista", collapsed: unassignedCollapsed }, ...orderedSections, ...(layout === "board" ? [{ id: "done", tag: null, name: "Concluídas", collapsed: false }] : [])];
+  const groups = orderedSections;
   // Keep bulk actions available while task checkboxes are used outside the panel.
   const taskSelectionControl = !today && <details className={`task-bulk-popup ${selecting ? "is-selecting" : ""}`} open={selecting}
     onKeyDown={(event) => { if (event.key === "Escape") { event.stopPropagation(); endSelection(); } }}>
@@ -842,16 +885,16 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
           if (selecting) endSelection();
           else setSelecting(true);
         }}>{selecting ? "Terminar seleção" : "Selecionar tarefas"}{selecting && <span className="bulk-selection-count">{selectedTasks.length}</span>}</summary>
-        <div className="task-bulk-controls"><strong>{selectedTasks.length} selecionadas</strong><button type="button" className="text-button" disabled={Boolean(busy) || !visible.length} onClick={() => setSelectedIds(visible.map((task) => task.id))}>Selecionar todas as filtradas</button><button type="button" className="text-button" disabled={Boolean(busy) || !selectedTasks.length} onClick={() => { setSelectedIds([]); setBulkLabels([]); }}>Limpar seleção</button>
+        <div className="task-bulk-controls"><strong>{selectedTasks.length} selecionadas</strong><ActionButton type="button" className="text-button" disabled={Boolean(busy) || !visible.length} onClick={() => setSelectedIds(visible.map((task) => task.id))}>Selecionar todas as filtradas</ActionButton><ActionButton type="button" className="text-button" disabled={Boolean(busy) || !selectedTasks.length} onClick={() => { setSelectedIds([]); setBulkLabels([]); }}>Limpar seleção</ActionButton>
         <div className="bulk-label-actions"><div className="bulk-label-picker">{!selectedTasks.length && <small>Seleciona pelo menos uma tarefa</small>}<MultiSelect label="Etiquetas para adicionar às tarefas selecionadas" options={compatibleLabels} value={applicableLabels} disabled={Boolean(busy)} emptyMessage="Não existem etiquetas compatíveis com as tarefas selecionadas." onChange={setBulkLabels}/></div>
-        <button type="button" className="secondary-action" disabled={Boolean(busy) || !selectedTasks.length || !applicableLabels.length} onClick={() => applyBulk("add_labels")}>Adicionar labels</button></div>
-        <div className="bulk-completion-actions"><button type="button" className="primary-action" disabled={Boolean(busy) || !selectedTasks.some((task) => task.status !== "done")} onClick={() => applyBulk("close")}>{busy === "bulk" && <Spinner/>}Fechar selecionadas</button>
-        <button type="button" className="text-button danger" disabled={Boolean(busy) || !selectedTasks.length} onClick={() => applyBulk("delete")}>Eliminar selecionadas</button>
+        <ActionButton type="button" className="secondary-action" disabled={Boolean(busy) || !selectedTasks.length || !addableLabels.length} onClick={() => applyBulk("add_labels")}>{busy === "bulk" && <Spinner/>}Adicionar labels</ActionButton><ActionButton type="button" className="secondary-action" disabled={Boolean(busy) || !selectedTasks.length || !removableLabels.length} onClick={() => applyBulk("remove_labels")}>{busy === "bulk" && <Spinner/>}Remover labels</ActionButton></div>
+        <div className="bulk-completion-actions"><ActionButton type="button" className="primary-action" disabled={Boolean(busy) || !selectedTasks.some((task) => task.status !== "done")} onClick={() => applyBulk("close")}>{busy === "bulk" && <Spinner/>}Fechar selecionadas</ActionButton>
+        <ActionButton type="button" className="text-button danger" disabled={Boolean(busy) || !selectedTasks.length} onClick={() => applyBulk("delete")}>Eliminar selecionadas</ActionButton>
         </div>
         </div>
       </details>;
   const taskFilterControls = <>
-    <div className="task-filter-row"><div className="filters">{[["todo", "A fazer"], ["mine", "Minhas tarefas"], ["others", "Pendentes de outros intervenientes"], ["done", "Concluídas"], ["all", "Todas"]].map(([value, label]) => <button type="button" className={filter === value ? "active" : ""} onClick={() => setFilter(value)} key={value}>{label}</button>)}</div>{showSections && <div className="view-switch" aria-label="Apresentação das tarefas">{[["list", "Lista"], ["board", "Quadro"]].map(([value, text]) => <button type="button" key={value} aria-pressed={layout === value} className={layout === value ? "active" : ""} onClick={() => { setLayout(value); localStorage.setItem("taskLayout", value); }}>{text}</button>)}</div>}{!settingsFilters && (showSections || compactCreate) && !onCreateOpenChange && <TaskCreateButton formId={formId} open={showCreate} onClick={() => setShowCreate((value) => !value)}/>}</div>
+    <div className="task-filter-row"><div className="filters">{quickFilters.map(({ id: value, name: label }) => <ActionButton type="button" className={filter === value ? "active" : ""} onClick={() => setFilter(value)} key={value}>{label}</ActionButton>)}</div>{showSections && <div className="view-switch" aria-label="Apresentação das tarefas">{[["list", "Lista"], ["board", "Quadro"]].map(([value, text]) => <ActionButton type="button" key={value} aria-pressed={layout === value} disabled={Boolean(busy) || descriptionUploading} className={layout === value ? "active" : ""} onClick={() => { setLayout(value); localStorage.setItem("taskLayout", value); }}>{text}</ActionButton>)}</div>}{!settingsFilters && (showSections || compactCreate) && !onCreateOpenChange && <TaskCreateButton formId={formId} open={showCreate} onClick={() => setShowCreate((value) => !value)}/>}</div>
     <div className="task-search-filters">
       <label className="task-search-field">Pesquisar tarefas<input type="search" placeholder="Pesquisar no título ou descrição…" value={taskSearch} onChange={(event) => setTaskSearch(event.target.value)}/></label>
       <label>Responsável<Select aria-label="Filtrar tarefas por responsável" value={ownerFilter} onChange={(event) => setOwnerFilter(event.target.value)}><option value="all">Todos</option><option value="self">Eu</option><option value="none">Sem responsável</option>{[...ownerOptions].sort((a, b) => a[1].localeCompare(b[1], "pt-PT")).map(([id, name]) => <option key={id} value={id}>{name}</option>)}</Select></label>
@@ -859,58 +902,102 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
       {taskSelectionControl}
     </div>
   </>;
-  const labelViewControls = <>
-    {showSections && <details className="label-view-manager"><summary>Gerir vistas por etiqueta</summary><form className="new-task-section" onSubmit={createSection}>
-      <Select aria-label="Etiqueta da vista" value={columnTag} onChange={(event) => setColumnTag(event.target.value)}><option value="">Criar nova etiqueta…</option>{tags.filter((tag) => !sections.some((section) => section.tag === tag.id)).map((tag) => <option key={tag.id} value={tag.id}>{tag.name}</option>)}</Select>
-      {!columnTag && <input aria-label="Nome da nova etiqueta" placeholder="Nome da etiqueta…" maxLength={120} value={sectionName} onChange={(event) => setSectionName(event.target.value)}/>}
-      <button disabled={(!sectionName.trim() && !columnTag) || Boolean(busy)}>Adicionar vista</button></form>
-      {orderedSections.map((section) => <div className="label-view-row" key={section.id}><span>{section.name}</span><button type="button" className="text-button" disabled={Boolean(busy)} onClick={() => run(`remove-view-${section.id}`, () => api(`/task-sections/${section.id}/`, { method: "DELETE" }))}>Remover vista</button></div>)}<small>Arrasta os cabeçalhos das vistas por etiqueta para mudar a ordem. Remover uma vista preserva a etiqueta e as tarefas.</small></details>}
-  </>;
+  const labelViewControls = showSections && <TaskViewSettings preferences={preferences} sections={sections} tags={tags}/>;
   return <>
-    {settingsFilters && <div className="organization-toolbar with-task-action"><Popup className="filter-panel task-settings-panel">
+    {settingsFilters && <div className="organization-toolbar with-task-action"><Popup dismissOutside={false} className="filter-panel task-settings-panel">
       <summary>Filtros e configurações <span className="filter-indicator">{activeFilterCount || ""}</span></summary>
       {settingsFilters}
       {labelViewControls}
     </Popup><TaskCreateButton formId={formId} open={showCreate} onClick={() => setShowCreate((value) => !value)}/></div>}
+    {preferences.loading && <p role="status">A carregar vistas...</p>}
     {actionResult && <p className="task-action-result" role="status">{actionResult}</p>}
-    {((!showSections && !compactCreate) || showCreate) && <form id={formId} className="quick-task" onSubmit={createTask}><input aria-label="Título da nova tarefa" autoFocus={showSections || compactCreate} value={title} onChange={(event) => setTitle(event.target.value)} placeholder="Adicionar uma tarefa…"/><MarkdownEditor aria-label="Descrição da nova tarefa" rows={2} disabled={Boolean(busy)} value={description} onChange={(event) => setDescription(event.target.value)} placeholder="Descrição (opcional)"/><label className="new-task-meeting">Reunião<Select aria-label="Reunião da nova tarefa" disabled={Boolean(busy) || Boolean(defaultSession)} value={newSession} onChange={(event) => setNewSession(event.target.value)}><option value="">Sem reunião</option>{sessions.map((session) => <option key={session.id} value={session.id}>{session.title || "Reunião sem título"}</option>)}</Select></label><TaskOwnerPicker label="Responsável da nova tarefa" value={newOwner} onChange={setNewOwner} members={members} disabled={Boolean(busy)}/><button disabled={Boolean(busy) || !title.trim()}>{busy === "new" && <Spinner/>}Adicionar</button>{(showSections || compactCreate) && <button type="button" className="secondary" onClick={() => setShowCreate(false)}>Cancelar</button>}</form>}
+    {((!showSections && !compactCreate) || showCreate) && <form id={formId} className="quick-task" onSubmit={createTask}>
+      <label className="new-task-title">Título<input aria-label="Título da nova tarefa" autoFocus={showSections || compactCreate} value={title} onChange={(event) => setTitle(event.target.value)} placeholder="Adicionar uma tarefa…"/></label>
+      <MarkdownEditor onError={onError} onUploadingChange={setDescriptionUploading} aria-label="Descrição da nova tarefa" rows={2} disabled={Boolean(busy)} value={description} onChange={(event) => setDescription(event.target.value)} placeholder="Descrição (opcional)"/>
+      <div className="new-task-fields">
+        <label className="new-task-labels">Etiquetas<MultiSelect label="Etiquetas da nova tarefa" options={tags} value={newTags} disabled={Boolean(busy) || preferences.loading} onChange={setNewTags}/></label>
+        <label className="milestone-field">Milestone<Select aria-label="Milestone da nova tarefa" value={newMilestone} disabled={Boolean(busy) || milestonesLoading || Boolean(milestonesError) || !gitlabStatus?.enabled || !gitlabStatus?.has_token} onChange={(event) => setNewMilestone(event.target.value)}><option value="">{milestonesLoading ? "A carregar…" : "Sem milestone"}</option>{milestones.map((item) => <option key={item.id} value={item.id}>{item.title}</option>)}</Select></label>
+        <label>Data limite<DateTimePicker label="Data limite da nova tarefa" value={newDueAt} disabled={Boolean(busy)} onChange={(event) => setNewDueAt(event.target.value)}/></label>
+        <label>Lembrete<Select aria-label="Lembrete da nova tarefa" value={newReminder} disabled={Boolean(busy) || !newDueAt} onChange={(event) => setNewReminder(event.target.value)}>{REMINDER_OPTIONS.map(([value, label]) => <option value={value} key={value}>{label}</option>)}</Select></label>
+        <TaskOwnerPicker label="Responsável da nova tarefa" value={newOwner} onChange={setNewOwner} members={members} disabled={Boolean(busy)}/>
+        <label className="new-task-meeting">Reunião<Select aria-label="Reunião da nova tarefa" disabled={Boolean(busy) || Boolean(defaultSession)} value={newSession} onChange={(event) => setNewSession(event.target.value)}><option value="">Sem reunião</option>{sessions.map((session) => <option key={session.id} value={session.id}>{session.title || "Reunião sem título"}</option>)}</Select></label>
+      </div>
+      {milestonesError && <p role="alert">{milestonesError} <ActionButton type="button" className="text-button" onClick={() => setMilestonesRetry((value) => value + 1)}>Tentar novamente</ActionButton></p>}
+      <div className="new-task-actions"><ActionButton type="submit" className="primary-action" disabled={Boolean(busy) || descriptionUploading || !title.trim()}>{busy === "new" && <Spinner/>}Adicionar tarefa</ActionButton>{(showSections || compactCreate) && <ActionButton type="button" className="secondary-action" disabled={Boolean(busy) || descriptionUploading} onClick={() => setShowCreate(false)}>Cancelar</ActionButton>}</div>
+    </form>}
     {membersLoading && <small role="status">A consultar pessoas do GitLab…</small>}
-    {membersError && <div role="alert">Não foi possível consultar pessoas do GitLab: {membersError} <button type="button" disabled={Boolean(busy)} onClick={() => setMembersRetry((value) => value + 1)}>Tentar novamente</button></div>}
+    {membersError && <div role="alert">Não foi possível consultar pessoas do GitLab: {membersError} <ActionButton type="button" disabled={Boolean(busy)} onClick={() => setMembersRetry((value) => value + 1)}>Tentar novamente</ActionButton></div>}
     {taskFilterControls}
     {!settingsFilters && labelViewControls}
+    {showSections && !today && !groups.length && <p className="empty">Cria uma vista nas configurações para mostrar as tarefas.</p>}
+    {activeCard && layout === "board" && showSections && tasks.some((task) => task.id === activeCard.id) && createPortal(<aside id="task-board-detail" className="task-detail-drawer" style={{ width: drawerWidth }} aria-label="Detalhe da tarefa">
+      <div className="drawer-resizer" role="separator" aria-label="Ajustar largura do painel de detalhe" aria-orientation="vertical" aria-valuemin={clampTaskDetailWidth(0)} aria-valuemax={clampTaskDetailWidth(1200)} aria-valuenow={clampTaskDetailWidth(drawerWidth)} tabIndex={0}
+        onPointerDown={(event) => {
+          if (event.button !== 0) return;
+          event.preventDefault(); event.currentTarget.focus({ preventScroll: true });
+          drawerResize.current = { pointerId: event.pointerId, x: event.clientX, width: event.currentTarget.parentElement.getBoundingClientRect().width };
+          event.currentTarget.setPointerCapture(event.pointerId);
+        }}
+        onPointerMove={(event) => {
+          const start = drawerResize.current;
+          if (!start || start.pointerId !== event.pointerId) return;
+          setDrawerWidth(clampTaskDetailWidth(start.width + start.x - event.clientX));
+        }}
+        onPointerUp={(event) => {
+          const start = drawerResize.current;
+          if (!start || start.pointerId !== event.pointerId) return;
+          drawerResize.current = null;
+          saveDrawerWidth(start.width + start.x - event.clientX);
+          event.currentTarget.releasePointerCapture(event.pointerId);
+        }}
+        onPointerCancel={() => { if (drawerResize.current) setDrawerWidth(clampTaskDetailWidth(drawerResize.current.width)); drawerResize.current = null; }}
+        onLostPointerCapture={(event) => { if (drawerResize.current) { drawerResize.current = null; saveDrawerWidth(event.currentTarget.parentElement.getBoundingClientRect().width); } }}
+        onKeyDown={(event) => {
+          if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+          event.preventDefault();
+          const current = clampTaskDetailWidth(drawerWidth), step = event.shiftKey ? 60 : 20;
+          saveDrawerWidth(event.key === "Home" ? 0 : event.key === "End" ? 1200 : current + (event.key === "ArrowLeft" ? step : -step));
+        }}/>
+      <div className="drawer-content"><ActionButton type="button" className="text-button drawer-close" disabled={Boolean(busy) || descriptionUploading} onClick={() => { setActiveCard(null); setEditingTask(null); }}>Fechar</ActionButton>{renderTask(tasks.find((task) => task.id === activeCard.id), activeCard.column, true)}</div>
+    </aside>, document.body)}
     {today ? <div className="today-groups">{["Atrasadas", "Hoje", "Próximos sete dias", "Sem prazo"].map((group) => {
       const groupTasks = visible.filter((task) => !["done", "cancelled"].includes(task.status) && deadlineGroup(task) === group);
       return <section key={group}><h2>{group} <small>({groupTasks.length})</small></h2><div className="card-list">{groupTasks.length ? groupTasks.map((task) => renderTask(task)) : <p className="empty">Sem tarefas.</p>}</div></section>;
-    })}</div> : showSections ? <div className={`task-sections ${layout === "board" ? "task-board" : ""}`}>{groups.map((section) => {
+    })}</div> : showSections ? <div ref={boardSizer}><div ref={board} onScroll={(event) => { if (scrollbar.current) scrollbar.current.scrollLeft = event.currentTarget.scrollLeft; }} className={`task-sections ${layout === "board" ? "task-board" : ""}`}>{groups.map((section) => {
       const key = section.id ?? "unassigned";
-      const sectionTasks = tasksForLabelView(layout === "board" && section.id !== "done" ? visible.filter((task) => task.status !== "done") : visible, section, sections);
-      return <section className={`task-section ${dropTarget === key ? "drop-target" : ""}`} key={key}
+      const sectionTasks = baseVisible.filter((task) => matchesView(task, section, views));
+      return <section className={`task-section ${dropTarget === key ? "drop-target" : ""}`} key={key} style={layout === "board" ? { width: section.width || 360, flexBasis: section.width || 360 } : undefined}
         onDragOver={(event) => {
           if (busy || (draggedTask.current === null && draggedSection.current === null)) return;
-          if (draggedSection.current !== null && section.tag == null) return;
+          
           event.preventDefault(); event.dataTransfer.dropEffect = "move"; setDropTarget(key);
         }}
         onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setDropTarget((current) => current === key ? null : current); }}
         onDrop={(event) => draggedSection.current !== null ? reorderSections(event, section) : moveTask(event, section)}>
-        <button type="button" className="task-section-heading" aria-expanded={!section.collapsed} aria-controls={`task-section-${key}`} disabled={Boolean(busy)}
-          draggable={section.tag != null && !busy}
-          title={section.tag != null ? "Arrastar para reorganizar este separador" : undefined}
+        <ActionButton type="button" className="task-section-heading" aria-expanded={!section.collapsed} aria-controls={`task-section-${key}`} disabled={Boolean(busy)}
+          draggable={!busy && !preferences.saving}
+          title="Arrastar para reorganizar esta vista"
           onDragStart={(event) => {
-            if (busy || section.tag == null) { event.preventDefault(); return; }
+            if (busy) { event.preventDefault(); return; }
             event.stopPropagation(); draggedTask.current = null; draggedSection.current = section.id;
             event.dataTransfer.effectAllowed = "move";
             event.dataTransfer.setData("application/x-notetaker-section", String(section.id));
           }}
           onDragEnd={() => { draggedSection.current = null; setDropTarget(null); }}
-          onClick={() => toggleSection(section)}><span aria-hidden="true">{section.collapsed ? "▸" : "▾"}</span><strong>{section.name}</strong><span className="task-section-count">{sectionTasks.length}</span></button>
+          onClick={() => toggleSection(section)}><span aria-hidden="true">{section.collapsed ? "▸" : "▾"}</span><strong>{section.name}</strong><span className="task-section-count">{sectionTasks.length}</span></ActionButton>
         <div id={`task-section-${key}`} className="card-list task-section-body" hidden={section.collapsed && !sectionTasks.some((task) => task.id === targetId)}>{sectionTasks.length ? sectionTasks.map((task) => renderTask(task, section)) : <div className="empty">Sem tarefas nesta vista. Arrasta uma tarefa para aqui.</div>}</div>
+        {layout === "board" && <div className="column-resizer" role="separator" aria-label={`Largura de ${section.name}`} aria-orientation="vertical" tabIndex={0}
+          onPointerDown={(event) => { if (preferences.saving || event.button !== 0) return; event.currentTarget.setPointerCapture(event.pointerId); event.currentTarget.dataset.start = event.clientX; event.currentTarget.dataset.width = section.width || 360; }}
+          onPointerMove={(event) => { if (!event.currentTarget.hasPointerCapture(event.pointerId)) return; const width = Math.round(Math.max(240, Math.min(900, Number(event.currentTarget.dataset.width) + event.clientX - Number(event.currentTarget.dataset.start)))); const node = event.currentTarget.parentElement; node.style.width = `${width}px`; node.style.flexBasis = `${width}px`; }}
+          onPointerUp={(event) => { if (!event.currentTarget.hasPointerCapture(event.pointerId)) return; event.currentTarget.releasePointerCapture(event.pointerId); const width = Math.round(event.currentTarget.parentElement.getBoundingClientRect().width); preferences.save({ ...config, views: orderedSections.map((view) => view.id === section.id ? { ...view, width } : view) }); }}
+          onKeyDown={(event) => { if (!["ArrowLeft", "ArrowRight"].includes(event.key)) return; event.preventDefault(); const width = Math.max(240, Math.min(900, (section.width || 360) + (event.key === "ArrowRight" ? 20 : -20))); preferences.save({ ...config, views: orderedSections.map((view) => view.id === section.id ? { ...view, width } : view) }); }}/>} 
       </section>;
-    })}</div> : <div className="card-list">{visible.length ? visible.map((task) => renderTask(task)) : <div className="empty">Não existem tarefas nesta vista.</div>}</div>}
+    })}</div>{layout === "board" && createPortal(<div className="board-scrollbar" ref={scrollbar} onScroll={(event) => { if (board.current) board.current.scrollLeft = event.currentTarget.scrollLeft; }}><div style={{ width: boardWidth, height: 1 }}/></div>, document.body)}</div> : <div className="card-list">{visible.length ? visible.map((task) => renderTask(task)) : <div className="empty">Não existem tarefas nesta vista.</div>}</div>}
   </>;
 }
 
 function ListeningLogs({ logs }) {
-  return <div className="card-list logs-list">{logs.length === 0 ? <div className="empty">Não existem registos recentes da escuta ativa.</div> : logs.map((log) => <article className="card log-entry" key={log.id}><time>{new Date(log.recorded_at).toLocaleString()}</time><span>{log.language?.toUpperCase() || "Idioma desconhecido"}</span><p>{log.text}</p></article>)}</div>;
+  return <div className="card-list logs-list">{logs.length === 0 ? <div className="empty">Não existem registos recentes da escuta ativa.</div> : logs.map((log) => <article className="card log-entry" key={log.id}><time>{formatDateTime(log.recorded_at)}</time><span>{log.language?.toUpperCase() || "Idioma desconhecido"}</span><p>{log.text}</p></article>)}</div>;
 }
 
 // The date picker always includes recent summaries, separate from the Today summary.
@@ -920,13 +1007,13 @@ function DailySummaryPicker({ summaries, date, onDateChange, busy, onGenerate })
   return <Popup><summary aria-label="Escolher data do resumo">▾</summary>
     <div className="daily-summary-menu">
       <strong>Escolher outro dia</strong>
-      <form onSubmit={onGenerate}><input aria-label="Data do resumo" type="date" max={localDateValue()} value={date} onChange={(event) => onDateChange(event.target.value)}/><button disabled={!date || busy}>Gerar resumo</button></form>
+      <form onSubmit={onGenerate}><DatePicker label="Data do resumo" max={localDateValue()} value={date} onChange={(event) => onDateChange(event.target.value)}/><ActionButton disabled={!date || busy}>Gerar resumo</ActionButton></form>
       <section className="daily-summary-history" aria-label="Últimos cinco resumos diários">
         {!summaries.length && <p className="muted">Ainda não existem resumos diários.</p>}
-        <div className="daily-history-list">{summaries.map((item) => <button type="button" aria-pressed={selectedId === item.id} key={item.id} onClick={() => setSelectedId(item.id)}>
+        <div className="daily-history-list">{summaries.map((item) => <ActionButton type="button" aria-pressed={selectedId === item.id} key={item.id} onClick={() => setSelectedId(item.id)}>
           <strong>{item.summary_date ? `Resumo de ${formatCalendarDate(item.summary_date)}` : "Resumo diário"}</strong>
-          <small>Gerado em {new Date(item.created_at).toLocaleString("pt-PT")}</small>
-        </button>)}</div>
+          <small>Gerado em {formatDateTime(item.created_at)}</small>
+        </ActionButton>)}</div>
         {selected && <SummaryCard summary={selected} title={selected.summary_date ? `Resumo de ${formatCalendarDate(selected.summary_date)}` : "Resumo diário"}/>}
       </section>
     </div>
@@ -939,11 +1026,11 @@ function SummaryCard({ summary, title = "Resumo", onOpenTask }) {
     {summary.decisions?.length > 0 && <><h4>Decisões</h4><ul>{summary.decisions.map((item, index) => <li key={index}>{item}</li>)}</ul></>}
     {summary.pending_actions?.length > 0 && <><h4>Ações pendentes</h4><ul>{summary.pending_actions.map((action) => <li key={action.id}>
       <strong>{action.owner_label}:</strong>{" "}
-      {onOpenTask ? <button type="button" className="text-button" onClick={(event) => {
+      {onOpenTask ? <ActionButton type="button" className="text-button" onClick={(event) => {
         event.stopPropagation(); onOpenTask({ kind: "task", object_id: action.id, meeting_id: summary.session });
-      }}>{action.title}</button> : action.title}
+      }}>{action.title}</ActionButton> : action.title}
       {action.due_is_ambiguous ? ` · Prazo por confirmar${action.date_phrase ? `: ${action.date_phrase}` : ""}`
-        : action.due_at ? ` · ${new Date(action.due_at).toLocaleString("pt-PT")}` : ""}
+        : action.due_at ? ` · ${formatDateTime(action.due_at)}` : ""}
     </li>)}</ul></>}
     {summary.open_questions?.length > 0 && <><h4>Questões em aberto</h4><ul>{summary.open_questions.map((item, index) => <li key={index}>{item}</li>)}</ul></>}
   </article>;
@@ -959,7 +1046,7 @@ function ProcessingBadge({ processing, onRetry, onCancel, retrying = false, canc
   ].filter(Boolean).join(" · ");
   const elapsed = active ? formatElapsedTime(processing.processing_started_at) : "";
   const progress = active && !transcribing ? ` · ${processing.progress_percent}%` : "";
-  return <span className={`status-badge ${processing.state}`}>{active && <Spinner/>}{processing.message}{transcribing && counters && ` · ${counters}`}{progress}{elapsed && ` · ${elapsed}`}{active && onCancel && <button onClick={onCancel} disabled={cancelling}>{cancelling && <Spinner/>}Cancelar</button>}{processing.retryable && onRetry && <button onClick={onRetry} disabled={retrying}>{retrying && <Spinner/>}Repetir</button>}</span>;
+  return <span className={`status-badge ${processing.state}`}>{active && <Spinner/>}{processing.message}{transcribing && counters && ` · ${counters}`}{progress}{elapsed && ` · ${elapsed}`}{active && onCancel && <ActionButton onClick={onCancel} disabled={cancelling}>{cancelling && <Spinner/>}Cancelar</ActionButton>}{processing.retryable && onRetry && <ActionButton onClick={onRetry} disabled={retrying}>{retrying && <Spinner/>}Repetir</ActionButton>}</span>;
 }
 
 function Meetings({ sessions, refresh, onError, target, onNotice, projects, tags, tasks, taskProps, onOpenProject, onStartMeeting, captureBusy, recording }) {
@@ -1091,38 +1178,38 @@ function Meetings({ sessions, refresh, onError, target, onNotice, projects, tags
     return groups;
   }, []) || [];
   if (selected) return <div>
-    <button className="back" onClick={() => setSelected(null)}>← Todas as reuniões</button>
-    {selected.status === "scheduled" && <article className="card"><p>Reunião agendada. Podes preparar as notas antes de iniciar a gravação.</p><button disabled={captureBusy || recording} onClick={async () => { await onStartMeeting(selected.id); await open(selected.id); }}>Iniciar gravação desta reunião</button></article>}
-    <div className="meeting-title"><div className="title-editor">{editingTitle ? <input value={title} onChange={(event) => setTitle(event.target.value)} autoFocus/> : <h2>{selected.title || "Reunião sem título"}</h2>}<p>{new Date(selected.started_at).toLocaleString()}</p></div><div className="meeting-actions">{editingTitle ? <><button onClick={saveTitle} disabled={!title.trim() || busy === "rename"}>{busy === "rename" && <Spinner/>}Concluir</button><button onClick={() => { setTitle(selected.title); setEditingTitle(false); }}>Cancelar</button></> : <button onClick={() => setEditingTitle(true)}>Editar</button>}<Popup><summary>Exportar</summary><div className="export-menu"><button onClick={exportMarkdown} disabled={busy === "markdown"}>Markdown</button><button onClick={exportHtml} disabled={busy === "html"}>HTML</button><button onClick={exportPdf} disabled={busy === "pdf"}>PDF</button></div></Popup><button className="danger" onClick={deleteMeeting} disabled={busy === "delete"}>{busy === "delete" && <Spinner/>}Eliminar</button></div></div>
+    <ActionButton className="back" onClick={() => setSelected(null)}>← Todas as reuniões</ActionButton>
+    {selected.status === "scheduled" && <article className="card"><p>Reunião agendada. Podes preparar as notas antes de iniciar a gravação.</p><ActionButton disabled={captureBusy || recording} onClick={async () => { await onStartMeeting(selected.id); await open(selected.id); }}>Iniciar gravação desta reunião</ActionButton></article>}
+    <div className="meeting-title"><div className="title-editor">{editingTitle ? <input value={title} onChange={(event) => setTitle(event.target.value)} autoFocus/> : <h2>{selected.title || "Reunião sem título"}</h2>}<p>{formatDateTime(selected.started_at)}</p></div><div className="meeting-actions">{editingTitle ? <><ActionButton onClick={saveTitle} disabled={!title.trim() || busy === "rename"}>{busy === "rename" && <Spinner/>}Concluir</ActionButton><ActionButton onClick={() => { setTitle(selected.title); setEditingTitle(false); }}>Cancelar</ActionButton></> : <ActionButton onClick={() => setEditingTitle(true)}>Editar</ActionButton>}<Popup><summary>Exportar</summary><div className="export-menu"><ActionButton onClick={exportMarkdown} disabled={busy === "markdown"}>Markdown</ActionButton><ActionButton onClick={exportHtml} disabled={busy === "html"}>HTML</ActionButton><ActionButton onClick={exportPdf} disabled={busy === "pdf"}>PDF</ActionButton></div></Popup><ActionButton className="danger" onClick={deleteMeeting} disabled={busy === "delete"}>{busy === "delete" && <Spinner/>}Eliminar</ActionButton></div></div>
     <div className="meeting-meta"><div className="processing-actions"><ProcessingBadge processing={selected.processing} onRetry={retryProcessing} onCancel={cancelProcessing} retrying={busy === "retry"} cancelling={busy === "cancel"}/>{selected.status !== "scheduled" && <Popup className="processing-menu">
   <summary>Reprocessar</summary>
   <div className="export-menu">
-    <button onClick={retranscribe}
+    <ActionButton onClick={retranscribe}
       title={!selected.processing.retranscription_available ? "Não existem ficheiros de áudio disponíveis para voltar a transcrever." : ""}
       disabled={busy === "retranscribe" || !selected.processing.retranscription_available || ["pending", "processing"].includes(selected.processing.state)}>
       {busy === "retranscribe" && <Spinner/>}Voltar a transcrever
-    </button>
+    </ActionButton>
     {!selected.processing.retranscription_available && <p className="processing-menu-note">Áudio indisponível para voltar a transcrever.</p>}
-    <button onClick={verifyTranscriptions} disabled={Boolean(busy) || selected.status !== "complete" || ["pending", "processing"].includes(selected.processing.state)}>Verificar transcrições</button>
-    <button onClick={regenerateSummary}
+    <ActionButton onClick={verifyTranscriptions} disabled={Boolean(busy) || selected.status !== "complete" || ["pending", "processing"].includes(selected.processing.state)}>Verificar transcrições</ActionButton>
+    <ActionButton onClick={regenerateSummary}
       disabled={busy === "summary" || ["pending", "processing"].includes(selected.processing.state)}>
       {busy === "summary" && <Spinner/>}Voltar a resumir
-    </button>
-    <button onClick={regenerateTasks}
+    </ActionButton>
+    <ActionButton onClick={regenerateTasks}
       disabled={busy === "tasks" || ["pending", "processing"].includes(selected.processing.state)}>
       {busy === "tasks" && <Spinner/>}Voltar a criar tarefas
-    </button>
+    </ActionButton>
   </div>
 </Popup>}</div><label>Idioma <Select value={selected.language || ""} onChange={(event) => setLanguage(event.target.value)} disabled={busy === "language"}><option value="" disabled>Deteção automática</option><option value="pt">Português</option><option value="en">English</option></Select></label></div>
-    <nav className="section-tabs" aria-label="Conteúdo da reunião">{["Resumo", "Transcrição", "Notas", "Tarefas", "Organização"].map((panel) => <button type="button" key={panel} className={meetingPanel === panel ? "active" : ""} aria-pressed={meetingPanel === panel} onClick={() => setMeetingPanel(panel)}>{panel}</button>)}</nav>
+    <nav className="section-tabs" aria-label="Conteúdo da reunião">{["Resumo", "Transcrição", "Notas", "Tarefas", "Organização"].map((panel) => <ActionButton type="button" key={panel} className={meetingPanel === panel ? "active" : ""} aria-pressed={meetingPanel === panel} onClick={() => setMeetingPanel(panel)}>{panel}</ActionButton>)}</nav>
     <section className="meeting-panel" hidden={meetingPanel !== "Organização"}><article className="card"><h3>Projeto</h3><OrganizationFields item={selected} projects={projects} tags={tags} onSave={(changes) => run("organization", () => api(`/sessions/${selected.id}/`, { method: "PATCH", body: JSON.stringify(changes) }))}/></article>
     </section><section className="meeting-panel" hidden={meetingPanel !== "Resumo"}>
     {selected.status !== "scheduled" && selected.summaries.length === 0 && <article className="card summary pending-summary">{!["failed", "cancelled"].includes(selected.processing.state) && <Spinner/>}<p>{selected.processing.state === "failed" ? "Não foi possível gerar o resumo. Usa Repetir para tentar novamente." : selected.processing.state === "cancelled" ? "O processamento desta reunião foi cancelado." : "O resumo aparecerá quando o processamento terminar."}</p></article>}
     {selected.summaries.map((summary) => <SummaryCard summary={summary} key={summary.id} onOpenTask={taskProps.onOpenSource}/>)}
     </section><section className="meeting-panel" hidden={meetingPanel !== "Organização"}>
-    {selected.speakers.length > 0 && <article className="card participants"><h3>Participantes</h3>{selected.speakers.map((speaker) => { const isEditing = editingSpeaker?.id === speaker.id; return <div className="participant-row" key={speaker.id}><div className="participant-field"><span>{speaker.kind === "self" ? "A minha voz" : "Participante"}</span>{isEditing ? <input value={editingSpeaker.label} onChange={(event) => setEditingSpeaker({ ...editingSpeaker, label: event.target.value })} autoFocus/> : <strong>{speaker.label}</strong>}</div><div className="participant-actions">{isEditing ? <><button className="text-button" onClick={() => saveSpeaker(speaker)} disabled={!editingSpeaker.label.trim() || busy === `speaker-${speaker.id}`}>Concluir</button><button className="text-button secondary-text" onClick={() => setEditingSpeaker(null)}>Cancelar</button></> : <button className="text-button" onClick={() => setEditingSpeaker({ id: speaker.id, label: speaker.label })}>Editar</button>}{speaker.kind !== "self" && speaker.label !== "Outros" && !isEditing && <button className="text-button" onClick={() => mergeSpeaker(speaker)} disabled={busy === `merge-${speaker.id}`}>{busy === `merge-${speaker.id}` && <Spinner/>}Fundir em Outros</button>}</div></div>; })}</article>}
+    {selected.speakers.length > 0 && <article className="card participants"><h3>Participantes</h3>{selected.speakers.map((speaker) => { const isEditing = editingSpeaker?.id === speaker.id; return <div className="participant-row" key={speaker.id}><div className="participant-field"><span>{speaker.kind === "self" ? "A minha voz" : "Participante"}</span>{isEditing ? <input value={editingSpeaker.label} onChange={(event) => setEditingSpeaker({ ...editingSpeaker, label: event.target.value })} autoFocus/> : <strong>{speaker.label}</strong>}</div><div className="participant-actions">{isEditing ? <><ActionButton className="text-button" onClick={() => saveSpeaker(speaker)} disabled={!editingSpeaker.label.trim() || busy === `speaker-${speaker.id}`}>Concluir</ActionButton><ActionButton className="text-button secondary-text" onClick={() => setEditingSpeaker(null)}>Cancelar</ActionButton></> : <ActionButton className="text-button" onClick={() => setEditingSpeaker({ id: speaker.id, label: speaker.label })}>Editar</ActionButton>}{speaker.kind !== "self" && speaker.label !== "Outros" && !isEditing && <ActionButton className="text-button" onClick={() => mergeSpeaker(speaker)} disabled={busy === `merge-${speaker.id}`}>{busy === `merge-${speaker.id}` && <Spinner/>}Fundir em Outros</ActionButton>}</div></div>; })}</article>}
     </section><section className="meeting-panel" hidden={meetingPanel !== "Notas"}>
-    <article className="card notes"><h3>Notas pessoais</h3>{selected.notes.map((item) => <div id={`note-${item.id}`} className={target?.noteId === item.id ? "highlighted-segment" : ""} key={item.id}><p>{item.body}</p><OrganizationMenu item={item} projects={projects} tags={tags} onSave={(changes) => run(`note-${item.id}`, () => api(`/notes/${item.id}/`, { method: "PATCH", body: JSON.stringify(changes) }))}/></div>)}<textarea value={note} onChange={(event) => setNote(event.target.value)} placeholder="Adicionar uma nota…"/><button onClick={addNote} disabled={busy === "note"}>{busy === "note" && <Spinner/>}Guardar nota</button></article>
+    <article className="card notes"><h3>Notas pessoais</h3>{selected.notes.map((item) => <div id={`note-${item.id}`} className={target?.noteId === item.id ? "highlighted-segment" : ""} key={item.id}><p>{item.body}</p><OrganizationMenu item={item} projects={projects} tags={tags} onSave={(changes) => run(`note-${item.id}`, () => api(`/notes/${item.id}/`, { method: "PATCH", body: JSON.stringify(changes) }))}/></div>)}<textarea value={note} onChange={(event) => setNote(event.target.value)} placeholder="Adicionar uma nota…"/><ActionButton onClick={addNote} disabled={busy === "note"}>{busy === "note" && <Spinner/>}Guardar nota</ActionButton></article>
     </section><section className="meeting-panel" hidden={meetingPanel !== "Tarefas"}>
       <TaskList key={selected.id} {...taskProps} targetId={null} tasks={tasks.filter((task) => task.session === selected.id)} defaultSession={selected.id}/>
     </section><section className="meeting-panel" hidden={meetingPanel !== "Transcrição"}>
@@ -1133,7 +1220,7 @@ function Meetings({ sessions, refresh, onError, target, onNotice, projects, tags
       const highlighted = group.segments.some((segment) => target?.segmentId === segment.id);
       return <article className={`card ${highlighted ? "highlighted-segment" : ""}`} key={group.id}>
         {group.segments.map((segment) => <span id={`segment-${segment.id}`} className="segment-anchor" key={segment.id}/>) }
-        <div className="transcript-heading"><div><time className="transcript-timestamp">{formatTranscriptTime(group.startMs)}</time><strong>{group.speakerLabel}</strong><small>{group.languages.map((language) => language.toUpperCase()).join(" / ")}</small></div><button className="text-button" onClick={() => setEditingTranscript(editing ? null : group.id)}>{editing ? "Concluir" : "Editar"}</button></div>
+        <div className="transcript-heading"><div><time className="transcript-timestamp">{formatTranscriptTime(group.startMs)}</time><strong>{group.speakerLabel}</strong><small>{group.languages.map((language) => language.toUpperCase()).join(" / ")}</small></div><ActionButton className="text-button" onClick={() => setEditingTranscript(editing ? null : group.id)}>{editing ? "Concluir" : "Editar"}</ActionButton></div>
         {editing ? <div className="segment-editors">{group.segments.map((segment) => <textarea key={segment.id} defaultValue={segment.text} onBlur={(event) => event.target.value !== segment.text && run(`segment-${segment.id}`, () => api(`/segments/${segment.id}/`, { method: "PATCH", body: JSON.stringify({ text: event.target.value }) }))}/>)}</div> : <p className="transcript-text">{group.text}</p>}
       </article>;
     })}</div></section>
@@ -1141,8 +1228,8 @@ function Meetings({ sessions, refresh, onError, target, onNotice, projects, tags
   return <><OutlookCalendar target={target} onError={onError} onPrepare={async (meeting) => { setMeetingPanel("Notas"); await open(meeting.id); await refresh(); }}/><h2>As tuas reuniões</h2><div className="card-list">{sessions.map((session) => {
     const project = projects.find((item) => item.id === session.project);
     return <article className="card meeting-card" onClick={() => { setMeetingPanel(session.status === "scheduled" ? "Notas" : "Resumo"); open(session.id); }} key={session.id}>
-      <div><h3><button type="button" className="meeting-open">{session.title || "Reunião sem título"}</button></h3>
-        <p>{new Date(session.started_at).toLocaleString()} · {session.status === "scheduled" ? "Agendada" : session.status} · {session.language?.toUpperCase() || "A detetar idioma"}
+      <div><h3><ActionButton type="button" className="meeting-open">{session.title || "Reunião sem título"}</ActionButton></h3>
+        <p>{formatDateTime(session.started_at)} · {session.status === "scheduled" ? "Agendada" : session.status} · {session.language?.toUpperCase() || "A detetar idioma"}
           {project && <> · <a className="meeting-project-link" href={`#project-${project.id}`} onClick={(event) => { event.preventDefault(); event.stopPropagation(); onOpenProject(project.id); }}>{project.name}</a></>}
         </p></div><ProcessingBadge processing={session.processing}/>
     </article>;
@@ -1197,9 +1284,9 @@ function Settings({ ai, onOpenAISetup, microphoneId, setMicrophoneId, keepDispla
   return <article className="settings-grid card">
     <div className="ai-model-field">
       <div className="ai-model-heading"><span>Modelo para resumos, tarefas e perguntas à IA</span><div className="ai-model-actions">
-        <button type="button" className="ai-compatibility-check" aria-label="Verificar compatibilidade JSON" title={checkingCompatibility ? "A verificar compatibilidade JSON…" : "Verificar compatibilidade JSON"} aria-busy={checkingCompatibility} disabled={!ai.health?.ai_available || modelChanged || busy || checkingCompatibility || ai.checking} onClick={verifyCompatibility}><svg className={checkingCompatibility ? "ai-retry-spinning" : undefined} aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="m8 4-5 8 5 8m8-16 5 8-5 8M9 12l2 2 4-4"/></svg><span className="sr-only">Verificar compatibilidade JSON</span></button>
-        <button type="button" aria-label="Guia de instalação e configuração da IA" title="Guia de instalação e configuração da IA" onClick={onOpenAISetup}><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v6"/><circle cx="12" cy="7.5" r=".7" fill="currentColor" stroke="none"/></svg></button>
-        <button type="button" aria-label="Atualizar modelos e disponibilidade" title="Atualizar modelos e disponibilidade" disabled={ai.checking || modelsLoading || busy || checkingCompatibility} aria-busy={ai.checking || modelsLoading} onClick={() => { ai.check(); loadModels(); }}><svg className={ai.checking || modelsLoading ? "ai-retry-spinning" : undefined} aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6.1 6.1A8 8 0 0 1 20 12M4 12a8 8 0 0 0 13.9 5.9"/></svg></button>
+        <ActionButton type="button" className="ai-compatibility-check" aria-label="Verificar compatibilidade JSON" title={checkingCompatibility ? "A verificar compatibilidade JSON…" : "Verificar compatibilidade JSON"} aria-busy={checkingCompatibility} disabled={!ai.health?.ai_available || modelChanged || busy || checkingCompatibility || ai.checking} onClick={verifyCompatibility}><svg className={checkingCompatibility ? "ai-retry-spinning" : undefined} aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="m8 4-5 8 5 8m8-16 5 8-5 8M9 12l2 2 4-4"/></svg><span className="sr-only">Verificar compatibilidade JSON</span></ActionButton>
+        <ActionButton type="button" aria-label="Guia de instalação e configuração da IA" title="Guia de instalação e configuração da IA" onClick={onOpenAISetup}><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v6"/><circle cx="12" cy="7.5" r=".7" fill="currentColor" stroke="none"/></svg></ActionButton>
+        <ActionButton type="button" aria-label="Atualizar modelos e disponibilidade" title="Atualizar modelos e disponibilidade" disabled={ai.checking || modelsLoading || busy || checkingCompatibility} aria-busy={ai.checking || modelsLoading} onClick={() => { ai.check(); loadModels(); }}><svg className={ai.checking || modelsLoading ? "ai-retry-spinning" : undefined} aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6.1 6.1A8 8 0 0 1 20 12M4 12a8 8 0 0 0 13.9 5.9"/></svg></ActionButton>
       </div></div>
       <Select aria-label="Modelo de IA" value={currentModel} disabled={modelsLoading || busy || checkingCompatibility || !models.length} onChange={(event) => { setSelectedModel(event.target.value); setCompatibility(null); setSavedMessage(""); }}>
         {!currentModel && <option value="" disabled>Sem modelos disponíveis</option>}
@@ -1220,7 +1307,7 @@ function Settings({ ai, onOpenAISetup, microphoneId, setMicrophoneId, keepDispla
   <input type="checkbox" checked={keepDisplayAwake}
     onChange={(event) => setKeepDisplayAwake(event.target.checked)}/>
   Manter o ecrã ativo
-</label><label className="toggle"><input type="checkbox" checked={autoMeetingEnabled} onChange={(event) => setAutoMeetingEnabled(event.target.checked)}/> Iniciar reunião automaticamente ao entrar numa chamada Teams ou Webex</label><button className="save" onClick={save} disabled={busy || checkingCompatibility}>{busy && <Spinner/>}Guardar definições</button>{savedMessage && <p className="wide" role="status">{savedMessage}</p>}</article>;
+</label><label className="toggle"><input type="checkbox" checked={autoMeetingEnabled} onChange={(event) => setAutoMeetingEnabled(event.target.checked)}/> Iniciar reunião automaticamente ao entrar numa chamada Teams ou Webex</label><ActionButton className="save" onClick={save} disabled={busy || checkingCompatibility}>{busy && <Spinner/>}Guardar definições</ActionButton>{savedMessage && <p className="wide" role="status">{savedMessage}</p>}</article>;
 }
 
 export default function App() {
@@ -1259,7 +1346,7 @@ export default function App() {
   const [keepDisplayAwake, setKeepDisplayAwake] = useState(
     () => localStorage.getItem("keepDisplayAwake") === "true"
   ); 
-  const activeController = useRef(null), activeStarting = useRef(false), meetingStarting = useRef(false), activeRequested = useRef(activeEnabled);
+  const activeController = useRef(null), activeStarting = useRef(false), activeStartPending = useRef(null), meetingStarting = useRef(false), activeRequested = useRef(activeEnabled);
   const answerRequest = useRef(0);
   const notificationState = useRef({ initialized: false, taskIds: new Set(), summaryIds: new Set() });
   const refreshError = useRef("");
@@ -1356,19 +1443,24 @@ export default function App() {
     return () => { cancelled = true; clearInterval(timer); };
   }, [dailyJob, refresh]);
   useEffect(() => { const check = async () => { try { const due = await api("/reminders/due/"); for (const reminder of due) { await window.notetaker?.notify({ title: "Lembrete", body: reminder.task_title, target: { kind: "task", object_id: reminder.task } }); await api(`/reminders/${reminder.id}/notified/`, { method: "POST" }); } } catch (nextError) { setError(nextError.message); } }; check(); const timer = setInterval(check, 30000); return () => clearInterval(timer); }, []);
-  const startActiveMode = useCallback(async () => {
-    if (activeController.current || activeStarting.current || meetingStarting.current) return;
+  const startActiveMode = useCallback(() => {
+    if (activeController.current || activeStarting.current || meetingStarting.current) return activeStartPending.current;
     activeStarting.current = true;
-    try {
-      const controller = await startActiveListening((nextError) => setError(nextError.message), microphoneId);
-      if (!activeRequested.current || meetingStarting.current) { await controller.stop(); return; }
-      activeController.current = controller;
-      setActiveListening(controller);
-      window.notetaker?.setCaptureState("active-listening");
-    } catch (nextError) { setError(nextError.message); }
-    finally { activeStarting.current = false; }
+    // Await the entire start/dispose operation before acquiring the meeting microphone.
+    activeStartPending.current = (async () => {
+      try {
+        const controller = await startActiveListening((nextError) => setError(nextError.message), microphoneId);
+        if (!activeRequested.current || meetingStarting.current) { await controller.stop(); return; }
+        activeController.current = controller;
+        setActiveListening(controller);
+        window.notetaker?.setCaptureState("active-listening");
+      } catch (nextError) { setError(nextError.message); }
+      finally { activeStarting.current = false; activeStartPending.current = null; }
+    })();
+    return activeStartPending.current;
   }, [microphoneId]);
   const stopActiveMode = useCallback(async () => {
+    await activeStartPending.current;
     const controller = activeController.current;
     activeController.current = null;
     if (controller) await controller.stop();
@@ -1429,7 +1521,7 @@ export default function App() {
       } else {
         meetingStarting.current = true;
         await stopActiveMode();
-        const controller = await startCapture((nextError) => setError(nextError.message), microphoneId, Boolean(detectedCall) || fromTray, preparedSessionId);
+        const controller = await startCapture((nextError) => setError(nextError.message), microphoneId, Boolean(detectedCall) || fromTray || Boolean(activeEnabled && window.notetaker?.activateMeetingCapture), preparedSessionId);
         // Tray/button starts remain manual even if a call happens to be present.
         meetingEndNotice.current = { capture: controller, automatic: Boolean(detectedCall), lastNotifiedAt: 0 };
         setMeetingCapture(controller);
@@ -1650,30 +1742,31 @@ export default function App() {
       <div className="search-filters">
       <label>Projeto<Select value={projectFilter} onChange={(event) => setProjectFilter(event.target.value)}><option value="">Todos</option>{projects.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</Select></label>
       {view !== "Reuniões" && <label>Etiqueta<Select value={tagFilter} onChange={(event) => setTagFilter(event.target.value)}><option value="">Todas</option>{tags.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</Select></label>}
-      {view === "Pesquisa" && <><label>Participante<Select value={participantFilter} onChange={(event) => setParticipantFilter(event.target.value)}><option value="">Todos</option>{participants.map((item) => <option key={item.id} value={item.id}>{item.label} · {sessions.find((session) => session.id === item.session)?.title || "Reunião"}</option>)}</Select></label><label>Desde<input type="date" value={dateFrom} onChange={(event) => setDateFrom(event.target.value)}/></label><label>Até<input type="date" value={dateTo} min={dateFrom} onChange={(event) => setDateTo(event.target.value)}/></label></>}
-      <button type="button" className="text-button" onClick={() => { setProjectFilter(""); setTagFilter(""); setParticipantFilter(""); setDateFrom(""); setDateTo(""); }}>Limpar filtros</button>
+      {view === "Pesquisa" && <><label>Participante<Select value={participantFilter} onChange={(event) => setParticipantFilter(event.target.value)}><option value="">Todos</option>{participants.map((item) => <option key={item.id} value={item.id}>{item.label} · {sessions.find((session) => session.id === item.session)?.title || "Reunião"}</option>)}</Select></label><label>Desde<DatePicker label="Desde" value={dateFrom} onChange={(event) => setDateFrom(event.target.value)}/></label><label>Até<DatePicker label="Até" value={dateTo} min={dateFrom} onChange={(event) => setDateTo(event.target.value)}/></label></>}
+      <ActionButton type="button" className="text-button" onClick={() => { setProjectFilter(""); setTagFilter(""); setParticipantFilter(""); setDateFrom(""); setDateTo(""); }}>Limpar filtros</ActionButton>
     </div>  </>;
-  return <main className="shell"><AISetupGuide {...ai} open={aiSetupOpen} onClose={() => setAISetupOpen(false)}/><aside><div className="brand"><img className="brand-mark" src={nexusSymbol} alt=""/><strong>Nexus AI</strong></div><nav>{VIEWS.map((item) => <button className={view === item ? "active" : ""} onClick={() => selectView(item)} key={item}>{item}</button>)}</nav><div className="sidebar-controls">
-      <button type="button" className="sidebar-control" role="switch" aria-label="Escuta ativa" aria-checked={activeEnabled} disabled={captureBusy || Boolean(meetingCapture)} onClick={toggleActiveListening} title={meetingCapture ? "Reunião em curso" : activeListening ? "Escuta ativa" : "Captura pausada"}>
+  return <main className="shell"><AISetupGuide {...ai} open={aiSetupOpen} onClose={() => setAISetupOpen(false)}/><aside><div className="brand"><img className="brand-mark" src={nexusSymbol} alt=""/><strong>Nexus AI</strong></div><nav>{VIEWS.map((item) => <ActionButton className={view === item ? "active" : ""} onClick={() => selectView(item)} key={item}>{item}</ActionButton>)}</nav><div className="sidebar-controls">
+      <ActionButton type="button" className="sidebar-control" role="switch" aria-label="Escuta ativa" aria-checked={activeEnabled} disabled={captureBusy || Boolean(meetingCapture)} onClick={toggleActiveListening} title={meetingCapture ? "Reunião em curso" : activeListening ? "Escuta ativa" : "Captura pausada"}>
         <span aria-hidden="true" className={activeListening || meetingCapture ? "live-dot" : "idle-dot"}/><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3M8 22h8"/></svg><span className="sidebar-control-label">{meetingCapture ? "Reunião em curso" : "Escuta ativa"}</span><span aria-hidden="true" className="sidebar-toggle"/>
-      </button>
-      <button type="button" className="sidebar-control" role="switch" aria-label="Sincronização GitLab" aria-checked={Boolean(gitlabStatus?.enabled)} disabled={gitlabBusy || !gitlabStatus || (!gitlabStatus.enabled && !gitlabStatus.has_token)} onClick={toggleGitLab} title={gitlabStatus?.error || (!gitlabStatus?.has_token ? "Configura o token GitLab nas Definições." : gitlabStatus.enabled ? "Sincronização GitLab ativa" : "Sincronização GitLab desativada")}>
+      </ActionButton>
+      <ActionButton type="button" className="sidebar-control" role="switch" aria-label="Sincronização GitLab" aria-checked={Boolean(gitlabStatus?.enabled)} disabled={gitlabBusy || !gitlabStatus || (!gitlabStatus.enabled && !gitlabStatus.has_token)} onClick={toggleGitLab} title={gitlabStatus?.error || (!gitlabStatus?.has_token ? "Configura o token GitLab nas Definições." : gitlabStatus.enabled ? "Sincronização GitLab ativa" : "Sincronização GitLab desativada")}>
         <span aria-hidden="true" className={gitlabStatus?.enabled && gitlabStatus.has_token && !gitlabStatus.error ? "live-dot" : "idle-dot"}/><span aria-hidden="true"><GitLabIcon/></span><span className="sidebar-control-label">GitLab</span><span aria-hidden="true" className="sidebar-toggle"/>
-      </button>
-    </div></aside><section className="content"><header><div className="header-title"><p className="eyebrow">LOCAL · PRIVADO</p><h1>{view}</h1></div><div className="header-question"><AIQuestionBar onOpenSource={openSource} panelContainer={aiQuestionPanel}/></div><div className="header-actions"><div className="daily-summary-button"><button onClick={() => generateDaily(localDateValue())} disabled={Boolean(dailyJob)}>{dailyJob && <Spinner/>}Resumo do dia</button><DailySummaryPicker summaries={dailySummaries.slice(0, 5)} date={dailyDate} onDateChange={setDailyDate} busy={Boolean(dailyJob)} onGenerate={generateSelectedDaily}/></div><button className={`capture ${meetingCapture ? "active" : ""}`} onClick={() => toggleMeeting()} disabled={captureBusy}>{captureBusy && <Spinner/>}{meetingCapture ? "Terminar reunião" : "Iniciar reunião"}</button></div></header>
+      </ActionButton>
+    </div></aside><section className={`content ${view === "Hoje" ? "today-page" : ""}`}><header><div className="header-title"><p className="eyebrow">LOCAL · PRIVADO</p><h1>{view}</h1></div><div className="header-question"><AIQuestionBar onOpenSource={openSource} panelContainer={aiQuestionPanel}/></div><div className="header-actions"><div className="daily-summary-button"><ActionButton onClick={() => generateDaily(localDateValue())} disabled={Boolean(dailyJob)}>{dailyJob && <Spinner/>}Resumo do dia</ActionButton><DailySummaryPicker summaries={dailySummaries.slice(0, 5)} date={dailyDate} onDateChange={setDailyDate} busy={Boolean(dailyJob)} onGenerate={generateSelectedDaily}/></div><ActionButton className={`capture ${meetingCapture ? "active" : ""}`} onClick={() => toggleMeeting()} disabled={captureBusy}>{captureBusy && <Spinner/>}{meetingCapture ? "Terminar reunião" : "Iniciar reunião"}</ActionButton></div></header>
     <div ref={aiQuestionPanel}/>
     {captureEndPrompt !== null && <div className="notice capture-end-prompt" role="alert">
       <span>A chamada terminou. Queres parar a gravação?</span>
-      <button disabled={captureBusy} onClick={() => meetingEndAction.current?.({ meeting_id: captureEndPrompt, action: "stop" })}>Sim</button>
-      <button disabled={captureBusy} onClick={() => meetingEndAction.current?.({ meeting_id: captureEndPrompt, action: "continue" })}>Não</button>
+      <ActionButton disabled={captureBusy} onClick={() => meetingEndAction.current?.({ meeting_id: captureEndPrompt, action: "stop" })}>Sim</ActionButton>
+      <ActionButton disabled={captureBusy} onClick={() => meetingEndAction.current?.({ meeting_id: captureEndPrompt, action: "continue" })}>Não</ActionButton>
     </div>}
-    {error && <div className="error">{error}<button onClick={() => setError("")}>×</button></div>}{notice && <div className="notice">{notice}<button onClick={() => setNotice("")}>×</button></div>}
-    {["Hoje", "Reuniões", "Pesquisa"].includes(view) && <div className={`organization-toolbar ${view === "Hoje" ? "with-task-action" : ""}`}><Popup className="filter-panel"><summary>Filtros <span className="filter-indicator">{activeOrganizationFilterCount || ""}</span></summary>{organizationFilters}</Popup>{view === "Hoje" && <TaskCreateButton formId="today-new-task-form" open={taskCreateOpen} onClick={() => setTaskCreateOpen((value) => !value)}/>}</div>}
+    {error && <div className="error">{error}<ActionButton onClick={() => setError("")}>×</ActionButton></div>}{notice && <div className="notice">{notice}<ActionButton onClick={() => setNotice("")}>×</ActionButton></div>}
+    {["Hoje", "Reuniões", "Pesquisa"].includes(view) && <div className={`organization-toolbar ${view === "Hoje" ? "with-task-action" : ""}`}><Popup dismissOutside={false} className="filter-panel"><summary>Filtros <span className="filter-indicator">{activeOrganizationFilterCount || ""}</span></summary>{organizationFilters}</Popup>{view === "Hoje" && <TaskCreateButton formId="today-new-task-form" open={taskCreateOpen} onClick={() => setTaskCreateOpen((value) => !value)}/>}</div>}
     {view === "Notas" && <Notes notes={notes} sessions={sessions} projects={projects} refresh={refresh} onError={setError} onOpenSource={openSource} targetId={contentDetail?.id} OrganizationMenu={OrganizationMenu} AutoSizeTextarea={AutoSizeTextarea}/>}
     {view === "Projetos" && <Projects target={projectTarget} taskProps={taskProps} projects={projects} tags={tags} sessions={sessions} tasks={tasks} notes={notes} summaries={summaries} refresh={refresh} onError={setError} onOpen={openSource} onProjectSaved={(item) => setProjects((items) => [...items.filter((existing) => existing.id !== item.id), item].sort((a, b) => a.name.localeCompare(b.name)))} onTagSaved={(item) => setTags((items) => [...items.filter((existing) => existing.id !== item.id), item].sort((a, b) => a.name.localeCompare(b.name)))}/>}
-    {view === "Hoje" && latestDaily && <SummaryCard summary={latestDaily} title={latestDaily.summary_date ? `Resumo de ${formatCalendarDate(latestDaily.summary_date)}` : "Resumo mais recente"}/>} {(view === "Hoje" || view === "Tarefas") && <TaskList {...taskProps} initialFilter="mine" settingsFilters={view === "Tarefas" ? organizationFilters : null} activeFilterCount={activeOrganizationFilterCount} tasks={organizationTasks} today={view === "Hoje"} showSections={view === "Tarefas"} compactCreate={view === "Hoje"} createOpen={taskCreateOpen} onCreateOpenChange={setTaskCreateOpen}/>} {view === "Reuniões" && <Meetings captureBusy={captureBusy} recording={Boolean(meetingCapture)} onStartMeeting={(id) => toggleMeeting(null, false, id)} onOpenProject={(id) => openSource({ kind: "project", object_id: id })} tasks={tasks} taskProps={taskProps} projects={projects} tags={tags} key={meetingsKey} sessions={organizationSessions} refresh={refresh} onError={setError} target={meetingTarget} onNotice={setNotice}/>} {view === "Pesquisa" && <><div className="search"><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Pesquisar ou perguntar sobre as reuniões…"/><button type="button" onClick={ask} disabled={asking}>{asking && <Spinner/>}{asking ? "A pensar…" : "Pesquisa de IA"}</button></div>{contentDetail && <article className="card"><h3>{contentDetail.title || "Nota pessoal"}</h3><p>{contentDetail.body}</p><OrganizationMenu item={contentDetail} projects={projects} tags={tags} onSave={async (changes) => {
+    {view === "Hoje" && <UpcomingMeetings onOpen={openSource} onError={setError}/>}
+    {view === "Hoje" && latestDaily && <SummaryCard summary={latestDaily} title={latestDaily.summary_date ? `Resumo de ${formatCalendarDate(latestDaily.summary_date)}` : "Resumo mais recente"}/>} {(view === "Hoje" || view === "Tarefas") && <TaskList {...taskProps} initialFilter="mine" settingsFilters={view === "Tarefas" ? organizationFilters : null} activeFilterCount={activeOrganizationFilterCount} tasks={organizationTasks} today={view === "Hoje"} showSections={view === "Tarefas"} compactCreate={view === "Hoje"} createOpen={taskCreateOpen} onCreateOpenChange={setTaskCreateOpen}/>} {view === "Reuniões" && <Meetings captureBusy={captureBusy} recording={Boolean(meetingCapture)} onStartMeeting={(id) => toggleMeeting(null, false, id)} onOpenProject={(id) => openSource({ kind: "project", object_id: id })} tasks={tasks} taskProps={taskProps} projects={projects} tags={tags} key={meetingsKey} sessions={organizationSessions} refresh={refresh} onError={setError} target={meetingTarget} onNotice={setNotice}/>} {view === "Pesquisa" && <><div className="search"><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Pesquisar ou perguntar sobre as reuniões…"/><ActionButton type="button" onClick={ask} disabled={asking}>{asking && <Spinner/>}{asking ? "A pensar…" : "Pesquisa de IA"}</ActionButton></div>{contentDetail && <article className="card"><h3>{contentDetail.title || "Nota pessoal"}</h3><p>{contentDetail.body}</p><OrganizationMenu item={contentDetail} projects={projects} tags={tags} onSave={async (changes) => {
       try { const saved = await api(`/notes/${contentDetail.id}/`, { method: "PATCH", body: JSON.stringify(changes) }); setContentDetail(saved); await refresh(); }
       catch (nextError) { setError(nextError.message); }
-    }}/><button onClick={() => setContentDetail(null)}>Fechar</button></article>}{chatAnswer && <article className="card answer"><h3>Resposta</h3><p>{chatAnswer.answer}</p>{chatAnswer.warning && <small>{chatAnswer.warning}</small>}<ReferenceInfo label="Fontes da resposta">{chatAnswer.sources?.length ? <span className="answer-sources">{chatAnswer.sources.map((source) => <button key={source.id} onClick={() => openSource(source)}><span>{source.meeting_title} · {source.speaker}</span><small>{source.text}</small></button>)}</span> : <span className="reference-text">Sem evidência suficiente.</span>}</ReferenceInfo></article>}{searchLoading && <p role="status">A pesquisar…</p>}{visibleResults && <div className="card-list search-results">{visibleResults.sources?.length ? visibleResults.sources.map((source) => <button className="card search-result" key={source.id} onClick={() => openSource(source)}><div className="search-result-meta"><span>{{segment: "Transcrição", summary: "Resumo", note: "Nota", task: "Tarefa", session: "Reunião"}[source.kind]}</span><span>{source.title || source.meeting_title}</span></div><p>{source.text}</p></button>) : <div className="empty">Não foram encontrados resultados locais.</div>}{visibleResults.has_more && <button type="button" className="secondary-action" onClick={loadMoreSearch} disabled={loadingMore} aria-busy={loadingMore}>{loadingMore && <Spinner/>}{loadingMore ? "A carregar…" : "Ver mais"}</button>}</div>}</>} {view === "Definições" && <Settings ai={ai} onOpenAISetup={() => setAISetupOpen(true)} microphoneId={microphoneId} setMicrophoneId={setMicrophoneId}
+    }}/><ActionButton onClick={() => setContentDetail(null)}>Fechar</ActionButton></article>}{chatAnswer && <article className="card answer"><h3>Resposta</h3><p>{chatAnswer.answer}</p>{chatAnswer.warning && <small>{chatAnswer.warning}</small>}<ReferenceInfo label="Fontes da resposta">{chatAnswer.sources?.length ? <span className="answer-sources">{chatAnswer.sources.map((source) => <ActionButton key={source.id} onClick={() => openSource(source)}><span>{source.meeting_title} · {source.speaker}</span><small>{source.text}</small></ActionButton>)}</span> : <span className="reference-text">Sem evidência suficiente.</span>}</ReferenceInfo></article>}{searchLoading && <p role="status">A pesquisar…</p>}{visibleResults && <div className="card-list search-results">{visibleResults.sources?.length ? visibleResults.sources.map((source) => <ActionButton className="card search-result" key={source.id} onClick={() => openSource(source)}><div className="search-result-meta"><span>{{segment: "Transcrição", summary: "Resumo", note: "Nota", task: "Tarefa", session: "Reunião"}[source.kind]}</span><span>{source.title || source.meeting_title}</span></div><p>{source.text}</p></ActionButton>) : <div className="empty">Não foram encontrados resultados locais.</div>}{visibleResults.has_more && <ActionButton type="button" className="secondary-action" onClick={loadMoreSearch} disabled={loadingMore} aria-busy={loadingMore}>{loadingMore && <Spinner/>}{loadingMore ? "A carregar…" : "Ver mais"}</ActionButton>}</div>}</>} {view === "Definições" && <Settings ai={ai} onOpenAISetup={() => setAISetupOpen(true)} microphoneId={microphoneId} setMicrophoneId={setMicrophoneId}
   keepDisplayAwake={keepDisplayAwake} setKeepDisplayAwake={setKeepDisplayAwake} autoMeetingEnabled={autoMeetingEnabled} setAutoMeetingEnabled={setAutoMeetingEnabled} onError={setError}/>} {view === "Definições" && <><OutlookSettings onError={setError}/><GitLabSettings onError={setError} refresh={refresh}/></>} {view === "Logs" && <ListeningLogs logs={logs}/>}</section></main>;
 }

@@ -20,7 +20,7 @@ function CommentImage({ taskId, source, alt, width, height }) {
     if (!visible) return;
     const controller = new AbortController();
     setImage(""); setError("");
-    apiImage(`/tasks/${taskId}/comment-image/?source=${encodeURIComponent(source)}`, { signal: controller.signal })
+    apiImage(/^\/task-images\/[a-f0-9]{32}\.(png|jpg|gif|webp)$/.test(source) ? source : `/tasks/${taskId}/comment-image/?source=${encodeURIComponent(source)}`, { signal: controller.signal })
       .then((value) => { if (!controller.signal.aborted) setImage(value); })
       .catch((failure) => { if (!controller.signal.aborted) setError(failure.message); });
     return () => controller.abort();
