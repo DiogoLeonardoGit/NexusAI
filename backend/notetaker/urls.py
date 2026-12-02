@@ -25,6 +25,7 @@ urlpatterns = [
     path("outlook/", views.outlook_settings),
     path("outlook/sync/", views.outlook_snapshot),
     path("gitlab/", views.gitlab_settings),
+    path("gitlab/repositories/", views.gitlab_repositories),
     path("gitlab/check/", views.gitlab_connection_check),
     path("gitlab/labels/", views.gitlab_labels),
     path("gitlab/tasks/", views.gitlab_status_tasks),

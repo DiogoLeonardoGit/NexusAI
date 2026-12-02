@@ -49,6 +49,9 @@ def search_filters(values):
 
 def _filtered(queryset, kind, filters):
     """Inherit projects from meetings; label filters apply only to tasks."""
+    if kind == "task":
+        from .gitlab_repositories import visible_tasks
+        queryset = visible_tasks(queryset)
     meeting = "" if kind == "session" else "session__"
     own = "" if kind in ("session", "note", "task") else "session__"
     for field, lookup in (("project", "project_id"), ("tag", "tags__id")):

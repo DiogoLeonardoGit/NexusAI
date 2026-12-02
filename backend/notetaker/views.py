@@ -5,7 +5,7 @@ from pathlib import Path
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models import F
+from django.db.models import F, Q
 from django.http import HttpResponse, FileResponse
 from django.utils.html import escape
 from django.utils.dateparse import parse_date, parse_datetime
@@ -139,10 +139,11 @@ def ai_model_check(request):
 
 def _gitlab_status_groups(config):
     """Share exact category membership between counters and their local lists."""
-    from .services.gitlab_sync import pending_links
-    links = GitLabTask.objects.filter(connection=config)
+    from .services.gitlab_sync import pending_links, UNSENT_TIME_STATES
+    from .services.gitlab_repositories import repositories
+    links = GitLabTask.objects.filter(connection=config) if config else GitLabTask.objects.filter(connection__in=repositories())
     return {
-        "pending": pending_links(config),
+        "pending": pending_links(config) if config else links.filter(~Q(pending={}) | Q(task__time_entries__sync_state__in=UNSENT_TIME_STATES)).distinct(),
         "conflicts": links.exclude(conflicts={}),
         "hidden": links.filter(hidden=True),
         "inactive": links.filter(active=False),
@@ -156,10 +157,11 @@ def gitlab_status_tasks(request):
     category = request.query_params.get("category")
     if category not in {"pending", "conflicts", "hidden", "inactive"}:
         return Response({"detail": "Escolhe uma categoria GitLab válida."}, status=400)
-    config = GitLabConnection.objects.filter(pk=1).first()
+    from .services.gitlab_repositories import repository
+    config = repository(request.query_params.get("repository_id"))
     if config is None:
         return Response({"category": category, "count": 0, "results": []})
-    links = _gitlab_status_groups(config)[category].select_related("task").prefetch_related("task__time_entries")
+    links = _gitlab_status_groups(config if request.query_params.get("repository_id") else None)[category].select_related("task").prefetch_related("task__time_entries")
     results = [{
         "task_id": link.task_id, "title": link.task.title,
         "issue_iid": link.issue_iid, "project_id": link.project_id, "web_url": link.web_url,
@@ -178,7 +180,8 @@ def gitlab_settings(request):
     from .services import gitlab
     from .services.gitlab_sync import connection, sync_lock
     with sync_lock:
-        config = connection()
+        from .services.gitlab_repositories import repository, workflow_key
+        config = repository(request.query_params.get("repository_id"))
         if request.method == "PATCH":
             allowed = {"enabled", "write_enabled", "base_url", "project_path", "primary_labels", "start_label"}
             if not request.data or set(request.data) - allowed:
@@ -195,7 +198,7 @@ def gitlab_settings(request):
                     or (project_path and not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)+", project_path))
                     or any(part in (".", "..") for part in project_path.split("/"))):
                 raise ValidationError({"project_path": "Indica o caminho grupo/projeto, sem URL."})
-            rules = dict(gitlab.workflow())
+            rules = dict(gitlab.workflow(config))
             if "primary_labels" in request.data:
                 labels = request.data["primary_labels"]
                 if (not isinstance(labels, list) or len(labels) > 100
@@ -208,10 +211,16 @@ def gitlab_settings(request):
                     raise ValidationError({"start_label": "Indica o nome da etiqueta ou deixa vazio."})
                 rules["start_label"] = label.strip()
             changed = base_url != config.base_url or project_path != config.project_path
+            if changed and (config.project_id is not None or (config.pk == 1 and GitLabConnection.objects.exclude(pk=1).exists())):
+                raise ValidationError("Adiciona outro repositório em vez de alterar a identidade de uma ligação já confirmada.")
+            if config.pk != 1 and base_url != connection().base_url:
+                raise ValidationError("Os repositórios devem usar a mesma instância GitLab.")
+            if config.pk == 1 and base_url != config.base_url and GitLabConnection.objects.exclude(pk=1).exists():
+                raise ValidationError("Existem outros repositórios ligados a este servidor.")
             if changed and (config.gitlabtask_set.exists() or config.gitlablabel_set.exists()
                             or AppSetting.objects.filter(key__startswith="gitlab_publish_task_").exists()):
                 raise ValidationError({"detail": "Esta ligação já tem dados GitLab. Não é possível trocar de servidor ou projeto sem separar os dados existentes."})
-            enabled = request.data.get("enabled", False if changed else config.enabled)
+            enabled = request.data.get("enabled", False if changed and config.pk == 1 else config.enabled)
             if enabled and "enabled" in request.data and (not base_url or not project_path or changed or not gitlab.has_token()):
                 raise ValidationError({"detail": "Guarda o servidor, o projeto e um token antes de ativar a sincronização."})
             with transaction.atomic():
@@ -220,19 +229,62 @@ def gitlab_settings(request):
                     config.username, config.error, config.last_sync_at = "", "", None
                 config.base_url, config.project_path, config.enabled = base_url, project_path, enabled
                 config.save()
-                if "write_enabled" in request.data or changed:
+                if config.pk != 1 and "enabled" in request.data:
+                    primary = connection()
+                    primary.enabled = enabled
+                    primary.save(update_fields=["enabled"])
+                    config.enabled = True
+                    config.save(update_fields=["enabled"])
+                if "write_enabled" in request.data or (changed and config.pk == 1):
                     AppSetting.objects.update_or_create(key=gitlab.WRITE_SETTING, defaults={"value": False if changed else request.data["write_enabled"]})
                 if {"primary_labels", "start_label"} & set(request.data):
-                    AppSetting.objects.update_or_create(key=gitlab.WORKFLOW_SETTING, defaults={"value": rules})
-            if changed:
+                    AppSetting.objects.update_or_create(key=workflow_key(config), defaults={"value": rules})
+            if changed and config.pk == 1:
                 gitlab.set_token("")
-    groups = _gitlab_status_groups(config)
-    return Response({"base_url": config.base_url, "project_path": config.project_path, "enabled": config.enabled,
+    groups = _gitlab_status_groups(config if request.query_params.get("repository_id") else None)
+    from .services.gitlab_repositories import repositories, selection, metadata
+    return Response({"id": config.pk, "base_url": config.base_url, "project_path": config.project_path, "enabled": connection().enabled,
                      "read_only": not gitlab.writes_enabled(), "has_token": gitlab.has_token(),
-                     **gitlab.workflow(),
+                     "repositories": [metadata(item) for item in repositories()], "selected_repository_ids": selection(),
+                     **gitlab.workflow(config),
                      "username": config.username, "last_sync_at": config.last_sync_at, "error": config.error,
                      **{category: links.count() for category, links in groups.items()},
                      "available_tag_ids": list(config.gitlablabel_set.filter(project_id=config.project_id, available=True).values_list("tag_id", flat=True))})
+
+
+@api_view(["GET", "POST", "PATCH"])
+def gitlab_repositories(request):
+    """Manage same-instance repositories and a persistent selection without deleting issue history."""
+    from .services import gitlab
+    from .services.gitlab_sync import connection, sync_lock
+    from .services.gitlab_repositories import repositories, selection, save_selection, metadata
+    with sync_lock:
+        if request.method == "PATCH":
+            if set(request.data) != {"selected_ids"}:
+                raise ValidationError("Indica selected_ids, ou null para todos os repositórios.")
+            save_selection(request.data["selected_ids"])
+        elif request.method == "POST":
+            if set(request.data) != {"project_path"}:
+                raise ValidationError("Indica apenas o caminho do novo repositório.")
+            primary = connection()
+            if not primary.base_url or not primary.project_path or not gitlab.has_token():
+                raise ValidationError("Configura primeiro o servidor e o token GitLab.")
+            try:
+                client, _ = _gitlab_setup_client({"project_path": request.data["project_path"]})
+                user = client.get("/user")
+                gitlab.validate_identity(primary, user)
+                project = client.project()
+            except gitlab.GitLabError as exc:
+                return Response({"detail": str(exc)}, status=502)
+            if repositories().filter(project_id=project["id"]).exists() or repositories().filter(project_path=project["path_with_namespace"]).exists():
+                raise ValidationError("Este repositório já está configurado.")
+            if repositories().count() >= 100:
+                raise ValidationError("Podes configurar até 100 repositórios.")
+            GitLabConnection.objects.create(
+                base_url=primary.base_url, project_path=project["path_with_namespace"], project_id=project["id"],
+                user_id=user["id"], username=user["username"], enabled=True,
+            )
+        return Response({"selected_ids": selection(), "repositories": [metadata(config) for config in repositories()]})
 
 
 @api_view(["POST"])
@@ -246,11 +298,11 @@ def gitlab_credentials(request):
 
 
 @api_view(["GET"])
-def gitlab_labels(_request):
+def gitlab_labels(request):
     """Read project labels for setup without importing tasks or enabling sync."""
     from .services import gitlab
     try:
-        client = _gitlab_setup_client({})[0]
+        client = _gitlab_setup_client(dict(request.query_params.items()))[0]
         project = client.project()
         return Response(_gitlab_project_labels(client, project["id"]))
     except gitlab.GitLabError as exc:
@@ -260,9 +312,10 @@ def gitlab_labels(_request):
 def _gitlab_setup_client(data):
     """Validate draft connection details without saving settings or credentials."""
     from .services import gitlab
-    if set(data) - {"base_url", "project_path", "token"}:
+    if set(data) - {"base_url", "project_path", "token", "repository_id"}:
         raise ValidationError({"detail": "Configuração GitLab inválida."})
-    config = GitLabConnection.objects.filter(pk=1).first() or GitLabConnection()
+    from .services.gitlab_repositories import repository
+    config = repository(data.get("repository_id"))
     base_url = gitlab.normalize_base_url(data.get("base_url", config.base_url))
     project_path = data.get("project_path", config.project_path)
     if (not isinstance(project_path, str) or len(project_path) > 500
@@ -301,7 +354,8 @@ def gitlab_milestones(request):
     from .services import gitlab
     from .services.gitlab_sync import connection, sync_lock
     with sync_lock:
-        config = connection()
+        from .services.gitlab_repositories import repository
+        config = repository(request.query_params.get("repository_id"))
         if not config.enabled:
             return Response({"detail": "Ativa a sincronização GitLab para consultar milestones."}, status=400)
         try:
@@ -319,7 +373,8 @@ def gitlab_members(request):
     from .services import gitlab
     from .services.gitlab_sync import connection, sync_lock
     with sync_lock:
-        config = connection()
+        from .services.gitlab_repositories import repository
+        config = repository(request.query_params.get("repository_id"))
         if not config.enabled:
             return Response({"detail": "Ativa a sincronização GitLab para consultar pessoas."}, status=400)
         try:
@@ -337,7 +392,7 @@ def gitlab_sync(request):
     from .services import gitlab
     from .services.gitlab_sync import synchronize
     try:
-        return Response(synchronize())
+        return Response(synchronize(repository_id=request.query_params.get("repository_id")))
     except gitlab.GitLabError as exc:
         return Response({"detail": str(exc)}, status=502)
 
@@ -348,7 +403,7 @@ def gitlab_push(request):
     from .services import gitlab
     from .services.gitlab_sync import synchronize
     try:
-        return Response(synchronize(send_updates=True))
+        return Response(synchronize(send_updates=True, repository_id=request.query_params.get("repository_id")))
     except gitlab.GitLabError as exc:
         return Response({"detail": str(exc)}, status=502)
 
@@ -855,6 +910,8 @@ class TaskViewSet(viewsets.ModelViewSet):
             queryset = queryset.filter(owner=owner)
         if self.action == "list":
             queryset = queryset.exclude(gitlab__hidden=True).exclude(gitlab__active=False)
+            from .services.gitlab_repositories import visible_tasks
+            queryset = visible_tasks(queryset)
         # Dated tasks come first; missing deadlines fall back to newest creation.
         return queryset.order_by(F("due_at").asc(nulls_last=True), "-created_at", "-pk")
 
@@ -930,10 +987,10 @@ class TaskViewSet(viewsets.ModelViewSet):
         """Explicitly create a GitLab issue from this local task, preserving local identity."""
         from .services import gitlab
         from .services.gitlab_sync import publish_task
-        if request.data:
+        if set(request.data) - {"repository_id"}:
             return Response({"detail": "Envia a tarefa guardada, sem campos adicionais."}, status=400)
         try:
-            task = publish_task(self.get_object())
+            task = publish_task(self.get_object(), request.data.get("repository_id"))
             return Response(self.get_serializer(task).data)
         except gitlab.GitLabError as exc:
             return Response({"detail": str(exc)}, status=502)

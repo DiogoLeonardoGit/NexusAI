@@ -11,6 +11,18 @@ function setupOutlook({ app, ipcMain, safeStorage, shell, Notification, getWindo
   let busy = false;
   let checkingReminders = false;
   let cancelLogin = null;
+  let enabled = false;
+  let stateVersion = 0;
+  let syncController = null;
+  let paused = false;
+  let stateWrite = Promise.resolve();
+
+  function persistState(value) {
+    // Keep an opt-out ordered after any earlier activation; callers still receive write failures.
+    const next = stateWrite.then(() => localApi("/outlook/", "PATCH", value));
+    stateWrite = next.catch(() => undefined);
+    return next;
+  }
   try {
     if (fs.existsSync(credentialPath)) {
       if (!safeStorage.isEncryptionAvailable()) throw new Error("A proteção de credenciais Windows está indisponível.");
@@ -39,10 +51,10 @@ function setupOutlook({ app, ipcMain, safeStorage, shell, Notification, getWindo
     return { client_id: value.client_id, tenant: value.tenant };
   }
 
-  async function tokenRequest(parameters) {
+  async function tokenRequest(parameters, signal) {
     const config = validateConfiguration(credential);
     const response = await fetch(`https://login.microsoftonline.com/${config.tenant}/oauth2/v2.0/token`, {
-      method: "POST", redirect: "error", signal: AbortSignal.timeout(30000),
+      method: "POST", redirect: "error", signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30000)]) : AbortSignal.timeout(30000),
       body: new URLSearchParams({ client_id: config.client_id, ...parameters }),
     });
     const result = await response.json();
@@ -52,40 +64,56 @@ function setupOutlook({ app, ipcMain, safeStorage, shell, Notification, getWindo
     return result;
   }
 
-  async function accessToken() {
+  async function accessToken(signal) {
     if (!credential.refresh_token) throw new Error("Liga primeiro a conta Outlook.");
     if (credential.expires_at > Date.now() + 60000) return credential.access_token;
-    const result = await tokenRequest({ grant_type: "refresh_token", refresh_token: credential.refresh_token });
+    const result = await tokenRequest({ grant_type: "refresh_token", refresh_token: credential.refresh_token }, signal);
+    signal?.throwIfAborted();
     persist({ ...credential, access_token: result.access_token, refresh_token: result.refresh_token || credential.refresh_token, expires_at: Date.now() + result.expires_in * 1000 });
     return credential.access_token;
   }
 
-  async function graph(url, token) {
+  async function graph(url, token, signal) {
     // Calendar integration is read-only: Graph requests always use GET and no request body.
     const parsed = new URL(url);
     if (parsed.origin !== "https://graph.microsoft.com" || !parsed.pathname.startsWith("/v1.0/") || parsed.username || parsed.password) {
       throw new Error("A Microsoft devolveu um endereço de calendário inválido.");
     }
     const response = await fetch(parsed, {
-      method: "GET", redirect: "error", signal: AbortSignal.timeout(30000),
+      method: "GET", redirect: "error", signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30000)]) : AbortSignal.timeout(30000),
       headers: { Authorization: `Bearer ${token}`, Prefer: 'outlook.timezone="UTC", IdType="ImmutableId"' },
     });
     if (!response.ok) throw new Error(response.status === 401 ? "Volta a ligar a conta Outlook para renovar a autorização." : "Não foi possível consultar o Outlook. Verifica a ligação e as permissões do calendário.");
     return response.json();
   }
 
+  async function readState() {
+    const version = stateVersion;
+    try {
+      const backend = await localApi("/outlook/");
+      if (version === stateVersion) enabled = Boolean(!paused && backend.enabled && credential.refresh_token && backend.account_id === credential.account_id);
+      return backend;
+    } catch (failure) {
+      if (version === stateVersion) enabled = false;
+      throw failure;
+    }
+  }
+
   async function status() {
     let backend = {};
-    try { backend = await localApi("/outlook/"); }
+    try { backend = await readState(); }
     catch (nextError) { backend = { error: nextError.message }; }
-    return { client_id: credential.client_id || "", tenant: credential.tenant || "common", connected: Boolean(credential.refresh_token), name: credential.name || "", busy, last_sync_at: backend.last_sync_at || null, error: error || backend.error || "" };
+    return { client_id: credential.client_id || "", tenant: credential.tenant || "common", connected: Boolean(credential.refresh_token), enabled, name: credential.name || "", busy, last_sync_at: backend.last_sync_at || null, error: error || backend.error || "" };
   }
 
   async function exclusive(operation) {
     if (busy) throw new Error("A ligação Outlook está ocupada. Tenta novamente dentro de instantes.");
     busy = true;
     try { const result = await operation(); error = ""; return result; }
-    catch (nextError) { error = nextError.message; throw nextError; }
+    catch (nextError) {
+      if (!enabled && nextError.name === "AbortError") return { disabled: true };
+      error = nextError.message; throw nextError;
+    }
     finally { busy = false; }
   }
 
@@ -142,32 +170,43 @@ function setupOutlook({ app, ipcMain, safeStorage, shell, Notification, getWindo
   }
 
   async function synchronize(value) {
-    const dates = range(value);
-    const token = await accessToken();
-    const events = [];
-    let url = new URL("https://graph.microsoft.com/v1.0/me/calendarView");
-    url.search = new URLSearchParams({ startDateTime: dates.start, endDateTime: dates.end, "$top": "500", "$select": "id,subject,start,end,isAllDay,isCancelled" }).toString();
-    const pages = new Set();
-    while (url) {
-      if (pages.has(String(url)) || pages.size >= 1000) throw new Error("A resposta do calendário excedeu o limite de páginas.");
-      pages.add(String(url));
-      const result = await graph(url, token);
-      if (!Array.isArray(result.value)) throw new Error("A Microsoft devolveu um calendário inválido.");
-      for (const item of result.value) {
-        const utc = (date) => {
-          if (date?.timeZone !== "UTC" || typeof date.dateTime !== "string") throw new Error("O Outlook devolveu um fuso horário inesperado.");
-          const parsed = new Date(/[zZ]$|[+-]\d\d:\d\d$/.test(date.dateTime) ? date.dateTime : date.dateTime + "Z");
-          if (!Number.isFinite(+parsed)) throw new Error("O Outlook devolveu uma data inválida.");
-          return parsed.toISOString();
-        };
-        events.push({ remote_id: item.id, title: (item.subject || "Reunião sem título").slice(0, 240), starts_at: utc(item.start), ends_at: utc(item.end), all_day: item.isAllDay === true, cancelled: item.isCancelled === true });
+    await readState();
+    if (!enabled) return { disabled: true };
+    const controller = new AbortController();
+    syncController = controller;
+    try {
+      const dates = range(value);
+      const token = await accessToken(controller.signal);
+      controller.signal.throwIfAborted();
+      const events = [];
+      let url = new URL("https://graph.microsoft.com/v1.0/me/calendarView");
+      url.search = new URLSearchParams({ startDateTime: dates.start, endDateTime: dates.end, "$top": "500", "$select": "id,subject,start,end,isAllDay,isCancelled" }).toString();
+      const pages = new Set();
+      while (url) {
+        if (pages.has(String(url)) || pages.size >= 1000) throw new Error("A resposta do calendário excedeu o limite de páginas.");
+        pages.add(String(url));
+        const result = await graph(url, token, controller.signal);
+        controller.signal.throwIfAborted();
+        if (!Array.isArray(result.value)) throw new Error("A Microsoft devolveu um calendário inválido.");
+        for (const item of result.value) {
+          const utc = (date) => {
+            if (date?.timeZone !== "UTC" || typeof date.dateTime !== "string") throw new Error("O Outlook devolveu um fuso horário inesperado.");
+            const parsed = new Date(/[zZ]$|[+-]\d\d:\d\d$/.test(date.dateTime) ? date.dateTime : date.dateTime + "Z");
+            if (!Number.isFinite(+parsed)) throw new Error("O Outlook devolveu uma data inválida.");
+            return parsed.toISOString();
+          };
+          events.push({ remote_id: item.id, title: (item.subject || "Reunião sem título").slice(0, 240), starts_at: utc(item.start), ends_at: utc(item.end), all_day: item.isAllDay === true, cancelled: item.isCancelled === true });
+        }
+        if (events.length > 20000) throw new Error("O calendário excedeu o limite de eventos por sincronização.");
+        url = result["@odata.nextLink"] || null;
       }
-      if (events.length > 20000) throw new Error("O calendário excedeu o limite de eventos por sincronização.");
-      url = result["@odata.nextLink"] || null;
-    }
-    // Only publish after every page succeeded; an interrupted fetch cannot cancel cached events.
-    await localApi("/outlook/", "PATCH", { enabled: true, account_id: credential.account_id, name: credential.name });
-    return localApi("/outlook/sync/", "POST", { ...dates, account_id: credential.account_id, events });
+      // Only publish after every page succeeded; an interrupted fetch cannot cancel cached events.
+      controller.signal.throwIfAborted();
+      return await localApi("/outlook/sync/", "POST", { ...dates, account_id: credential.account_id, events });
+    } catch (failure) {
+      if (controller.signal.aborted) throw controller.signal.reason;
+      throw failure;
+    } finally { if (syncController === controller) syncController = null; }
   }
 
   function handle(name, callback) {
@@ -177,27 +216,57 @@ function setupOutlook({ app, ipcMain, safeStorage, shell, Notification, getWindo
     });
   }
   handle("status", status);
+  // Pausing is available during a sync: abort transport, preserve credentials and persist opt-out.
+  handle("enabled", async (value) => {
+    if (typeof value !== "boolean") throw new Error("Estado Outlook inválido.");
+    if (!value) {
+      stateVersion += 1; enabled = false; paused = true;
+      syncController?.abort(); cancelLogin?.();
+      for (const notification of retainedNotifications) notification.close();
+      await persistState({ enabled: false });
+      error = "";
+      return status();
+    }
+    return exclusive(async () => {
+      if (!credential.refresh_token) throw new Error("Liga primeiro a conta Outlook.");
+      const version = ++stateVersion;
+      await persistState({ enabled: true, account_id: credential.account_id, name: credential.name });
+      if (version !== stateVersion) return { disabled: true };
+      paused = false; enabled = true;
+      await synchronize();
+      return status();
+    });
+  });
   handle("configure", (value) => exclusive(async () => {
     const next = validateConfiguration(value);
-    await localApi("/outlook/", "PATCH", { enabled: false });
+    await persistState({ enabled: false });
+    stateVersion += 1; enabled = false; paused = true;
     persist(next);
     return { saved: true };
   }));
   handle("connect", () => exclusive(async () => {
+    const version = stateVersion;
     validateConfiguration(credential);
     await localApi("/outlook/"); // Check the schema before opening a sign-in window.
     const callback = await authorize();
     const result = await tokenRequest({ grant_type: "authorization_code", ...callback });
+    if (version !== stateVersion) return { disabled: true };
     if (!result.refresh_token) throw new Error("A Microsoft não autorizou acesso offline. Verifica as permissões.");
     const user = await graph("https://graph.microsoft.com/v1.0/me?$select=id,displayName,mail,userPrincipalName", result.access_token);
+    if (version !== stateVersion) return { disabled: true };
     if (typeof user.id !== "string" || !user.id) throw new Error("Não foi possível identificar a conta Outlook.");
     persist({ ...credential, account_id: user.id, name: user.mail || user.userPrincipalName || user.displayName || "Outlook", access_token: result.access_token, refresh_token: result.refresh_token, expires_at: Date.now() + result.expires_in * 1000 });
+    const activation = ++stateVersion;
+    await persistState({ enabled: true, account_id: credential.account_id, name: credential.name });
+    if (activation !== stateVersion) return { disabled: true };
+    paused = false; enabled = true;
     await synchronize();
     return { connected: true };
   }));
   handle("cancel", () => { cancelLogin?.(); return true; });
   handle("disconnect", () => exclusive(async () => {
-    await localApi("/outlook/", "PATCH", { enabled: false });
+    await persistState({ enabled: false });
+    stateVersion += 1; enabled = false; paused = true;
     persist({ client_id: credential.client_id, tenant: credential.tenant });
     return { connected: false };
   }));
@@ -209,14 +278,19 @@ function setupOutlook({ app, ipcMain, safeStorage, shell, Notification, getWindo
     if (checkingReminders || busy || !credential.refresh_token || !Notification.isSupported()) return;
     checkingReminders = true;
     try {
+      await readState();
+      if (!enabled) return;
+      const version = stateVersion;
       const due = await localApi("/outlook/events/due/");
       for (const event of due) {
+        if (!enabled || version !== stateVersion) break;
         const claim = await localApi(`/outlook/events/${event.id}/notified/`, "POST", { stage: event.stage, starts_at: event.starts_at });
         if (!claim.claimed) continue;
         const release = async () => {
           try { await localApi(`/outlook/events/${event.id}/release/`, "POST", { stage: event.stage, starts_at: event.starts_at, claimed_at: claim.claimed_at }); }
           catch (nextError) { error = nextError.message; }
         };
+        if (!enabled || version !== stateVersion) { await release(); break; }
         try {
           const notification = new Notification({ title: event.stage === "before" ? "Reunião dentro de 5 minutos" : "A reunião começa agora", body: event.title });
           retainedNotifications.add(notification);

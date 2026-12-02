@@ -4,7 +4,7 @@ import { createPortal } from "react-dom";
 import { usePopupOwners } from "./Popup";
 
 // Searchable label picker. A portal keeps the menu visible inside organization popovers.
-export default function MultiSelect({ options, value = [], onChange, disabled, label = "Etiquetas", emptyMessage = "Cria etiquetas em Projetos." }) {
+export default function MultiSelect({ options, value = [], onChange, disabled, label = "Etiquetas", placeholder = "Selecionar etiquetas…", emptyMessage = "Cria etiquetas em Projetos." }) {
   const [open, setOpen] = useState(false), [query, setQuery] = useState(""), [position, setPosition] = useState({});
   const trigger = useRef(null), opener = useRef(null), menu = useRef(null), search = useRef(null), pending = useRef(false);
   const id = useId();
@@ -51,11 +51,18 @@ export default function MultiSelect({ options, value = [], onChange, disabled, l
     finally { pending.current = false; }
   };
   const close = () => { setOpen(false); opener.current?.focus({ preventScroll: true }); };
+  // Keep the chips interactive for scrolling without forwarding a second click from a surrounding label.
+  const openFromLabels = (event) => {
+    event.preventDefault();
+    if (disabled || !options.length) return;
+    opener.current?.focus({ preventScroll: true });
+    setOpen((current) => !current);
+  };
   return <span className="custom-select multi-select">
     <span ref={trigger} className="select-trigger multi-select-trigger" aria-disabled={Boolean(disabled)} onKeyDown={(event) => { if (event.key === "Escape") close(); }}>
       {/* The opener precedes chip buttons so clicking a surrounding label never removes a tag. */}
       <button ref={opener} type="button" className="multi-select-open" role="combobox" disabled={disabled || !options.length} aria-label={label} aria-expanded={open} aria-haspopup="dialog" aria-controls={open ? id : undefined} onClick={() => setOpen(!open)} onKeyDown={(event) => { if (event.key === "ArrowDown") { event.preventDefault(); setOpen(true); } }}/>
-      <span className="selected-labels">{selected.length ? selected.map((option) => <span className="label-chip" key={option.id}><i style={{ backgroundColor: option.color || "#6699cc" }}/>{option.name}<ActionButton type="button" className="tag-remove" disabled={disabled} aria-label={`Remover etiqueta ${option.name}`} onClick={(event) => { event.stopPropagation(); return toggle(option); }}>×</ActionButton></span>) : "Selecionar etiquetas…"}</span><span aria-hidden="true">▾</span>
+      <span className="selected-labels" onClick={openFromLabels}>{selected.length ? selected.map((option) => <span className="label-chip" key={option.id}><i style={{ backgroundColor: option.color || "#6699cc" }}/>{option.name}<ActionButton type="button" className="tag-remove" disabled={disabled} aria-label={`Remover ${option.name}`} onClick={(event) => { event.stopPropagation(); return toggle(option); }}><span aria-hidden="true">×</span></ActionButton></span>) : placeholder}</span><span aria-hidden="true">▾</span>
     </span>
     {open && createPortal(<div ref={menu} id={id} data-popup-owners={owners} role="dialog" aria-label={label} className="select-menu multi-select-menu" style={{ position: "fixed", ...position }}
       onKeyDown={(event) => { if (event.key === "Escape") { event.stopPropagation(); close(); } }}>

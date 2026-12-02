@@ -965,6 +965,8 @@ def process_summary_job(job: ProcessingJob):
             Q(created_at__date=summary_date) | Q(completed_at__date=summary_date)
         ).distinct()
         notes = Note.objects.filter(created_at__date=summary_date)
+        from .gitlab_repositories import visible_tasks
+        tasks = visible_tasks(tasks)
         daily_parts.extend(f"Task [{task.status}]: {task.title}" for task in tasks)
         daily_parts.extend(f"Personal note: {note.body}" for note in notes)
         transcript = "\n".join(daily_parts)

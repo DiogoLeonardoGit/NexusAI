@@ -7,6 +7,7 @@ import { api, apiText } from "./api";
 import AudioTrimEditor, { transcriptionNotice } from "./AudioTrimEditor";
 import Select from "./Select";
 import MultiSelect from "./MultiSelect";
+import GitLabRepositoryPicker, { REPOSITORIES_CHANGED, publishRepositories } from "./GitLabRepositoryPicker";
 import DateTimePicker, { DatePicker } from "./DateTimePicker";
 import Popup, { useOutsideDismiss } from "./Popup";
 import GitLabSettings, { GitLabIcon, LocalToGitLabIcon } from "./GitLabSettings";
@@ -487,25 +488,33 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
   const [newSession, setNewSession] = useState(defaultSession || "");
   const [newOwner, setNewOwner] = useState({ owner: "self", owner_name: "", gitlab_assignee_id: null });
   const [ownerFilter, setOwnerFilter] = useState("all");
+  const [filter, setFilter] = useState(initialFilter), [editingTask, setEditingTask] = useState(null);
+  const repositoryOptions = gitlabStatus?.repositories || [];
+  const [newRepositoryId, setNewRepositoryId] = useState("");
+  const [publishingDestinations, setPublishingDestinations] = useState({});
+  const soleRepository = repositoryOptions.length === 1 ? repositoryOptions[0].id : "";
+  const activeRepository = editingTask ? editingTask.repository_id || soleRepository : newRepositoryId || soleRepository;
+  const repositoryQuery = activeRepository ? `?repository_id=${activeRepository}` : "";
+  const publishRepository = (task) => publishingDestinations[task.id] || task.gitlab_repository_id || soleRepository;
   const [members, setMembers] = useState([]), [membersLoading, setMembersLoading] = useState(false);
   const [membersError, setMembersError] = useState(""), [membersRetry, setMembersRetry] = useState(0);
   // Refresh the live catalogue when the connection changes; discard stale replies.
   useEffect(() => {
     let cancelled = false;
     setMembers([]); setMembersError(""); setMembersLoading(false);
-    if (!gitlabStatus?.enabled || !gitlabStatus?.has_token) return;
+    if (!gitlabStatus?.enabled || !gitlabStatus?.has_token || (repositoryOptions.length > 1 && !activeRepository)) return;
     setMembersLoading(true);
-    api("/gitlab/members/").then((items) => {
+    api(`/gitlab/members/${repositoryQuery}`).then((items) => {
       if (!Array.isArray(items)) throw new Error("Resposta inválida ao consultar pessoas do GitLab.");
       if (!cancelled) setMembers(items);
     }).catch((error) => { if (!cancelled) setMembersError(error.message); })
       .finally(() => { if (!cancelled) setMembersLoading(false); });
     return () => { cancelled = true; };
-  }, [gitlabStatus?.enabled, gitlabStatus?.has_token, gitlabStatus?.project_id, membersRetry]);
+  }, [gitlabStatus?.enabled, gitlabStatus?.has_token, gitlabStatus?.project_id, repositoryQuery, membersRetry]);
   const [localCreateOpen, setLocalCreateOpen] = useState(false), [layout, setLayout] = useState(() => localStorage.getItem("taskLayout") || "list");
   // The Tarefas page controls creation from its global filter row; other usages stay local.
   const showCreate = createOpen ?? localCreateOpen;
-  const creationVisible = (!showSections && !compactCreate) || showCreate;
+  const creationVisible = !editingTask && ((!showSections && !compactCreate) || showCreate);
   const setShowCreate = onCreateOpenChange ?? setLocalCreateOpen;
   const [taskSearch, setTaskSearch] = useState(""), [taskOrder, setTaskOrder] = useState("default");
   const [dropTarget, setDropTarget] = useState(null);
@@ -513,23 +522,23 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
   const draggedTask = useRef(null);
   const scrolledTarget = useRef(null);
   const boardDragEnded = useRef(0);
-  const [filter, setFilter] = useState(initialFilter), [editingTask, setEditingTask] = useState(null);
   const [milestones, setMilestones] = useState([]), [milestonesLoading, setMilestonesLoading] = useState(false);
   const [milestonesError, setMilestonesError] = useState(""), [milestonesRetry, setMilestonesRetry] = useState(0);
   // Fetch the live catalogue only while editing a linked task; ignore stale replies.
   useEffect(() => {
-    if (!creationVisible && !editingTask) return;
-    if (!gitlabStatus?.enabled || !gitlabStatus?.has_token) return;
     let cancelled = false;
-    setMilestones([]); setMilestonesError(""); setMilestonesLoading(true);
-    api("/gitlab/milestones/").then((items) => {
+    setMilestones([]); setMilestonesError(""); setMilestonesLoading(false);
+    if ((!creationVisible && !editingTask) || (repositoryOptions.length > 1 && !activeRepository)) return;
+    if (!gitlabStatus?.enabled || !gitlabStatus?.has_token) return;
+    setMilestonesLoading(true);
+    api(`/gitlab/milestones/${repositoryQuery}`).then((items) => {
       if (!Array.isArray(items)) throw new Error("Resposta inválida ao consultar milestones.");
       if (!cancelled) setMilestones(items);
     })
       .catch((error) => { if (!cancelled) setMilestonesError(error.message); })
       .finally(() => { if (!cancelled) setMilestonesLoading(false); });
     return () => { cancelled = true; };
-  }, [creationVisible, editingTask?.id, gitlabStatus?.enabled, gitlabStatus?.has_token, gitlabStatus?.project_id, milestonesRetry]);
+  }, [creationVisible, editingTask?.id, gitlabStatus?.enabled, gitlabStatus?.has_token, gitlabStatus?.project_id, repositoryQuery, milestonesRetry]);
   const draggedSection = useRef(null);
   const orderedSections = config.views ? views : [...sectionOrder.map((id) => views.find((section) => section.id === id)).filter(Boolean), ...views.filter((section) => !sectionOrder.includes(section.id))];
   const [dueAt, setDueAt] = useState(""), [minutesBefore, setMinutesBefore] = useState(15), [busy, setBusy] = useState(null);
@@ -550,7 +559,7 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
     const deadline = newDueAt ? new Date(newDueAt) : null;
     if (deadline && Number.isNaN(deadline.getTime())) { onError("Indica uma data limite válida."); return; }
     const saved = await run("new", () => api("/tasks/", { method: "POST", body: JSON.stringify({ title: title.trim(), description: description.trim(), tags: newTags, ...newOwner, status: "todo", session: newSession ? Number(newSession) : null,
-      ...(newMilestone ? { milestone_id: Number(newMilestone) } : {}), ...(deadline ? { due_at: deadline.toISOString(), reminder_offset_minutes: Number(newReminder) } : {}) }) }));
+      ...((newRepositoryId || soleRepository) ? { repository_id: Number(newRepositoryId || soleRepository) } : {}), ...(newMilestone ? { milestone_id: Number(newMilestone) } : {}), ...(deadline ? { due_at: deadline.toISOString(), reminder_offset_minutes: Number(newReminder) } : {}) }) }));
     if (saved) { setTitle(""); setDescription(""); setNewTags([]); setNewMilestone(""); setNewDueAt(""); setNewReminder(15); setNewOwner({ owner: "self", owner_name: "", gitlab_assignee_id: null }); setShowCreate(false); }
   };
   const toggleSection = (section) => {
@@ -596,7 +605,7 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
     const initialMinutes = task.reminder_minutes_before ?? 15;
     setEditingTask({ id: task.id, title: task.title, description: task.description || "", owner: task.owner, owner_name: task.owner_name || "",
       gitlab_assignee_id: task.gitlab_assignee_id ?? null,
-      gitlabLinked: Boolean(task.gitlab), milestone_id: (task.milestone || task.gitlab?.milestone)?.id ?? null,
+      repository_id: task.gitlab_repository_id || soleRepository, gitlabLinked: Boolean(task.gitlab), milestone_id: (task.milestone || task.gitlab?.milestone)?.id ?? null,
       tags: [...(task.tags || [])], session: task.session ?? null,
       original: { owner: task.owner, gitlab_assignee_id: task.gitlab_assignee_id ?? null, milestone_id: (task.milestone || task.gitlab?.milestone)?.id ?? null, dueAt: initialDueAt, minutesBefore: initialMinutes, estimateDuration: initialEstimate, estimateSeconds: task.estimate_seconds || 0, tags: [...(task.tags || [])], session: task.session ?? null } });
     setDueAt(initialDueAt); setMinutesBefore(initialMinutes);
@@ -606,7 +615,7 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
   const saveTask = async () => {
     if (busy || descriptionUploading || !editingTask?.title.trim()) return;
     const original = editingTask.original;
-    const changes = { title: editingTask.title.trim(), description: editingTask.description.trim() };
+    const changes = { title: editingTask.title.trim(), description: editingTask.description.trim(), ...(!editingTask.gitlabLinked ? { repository_id: editingTask.repository_id ? Number(editingTask.repository_id) : null } : {}) };
     // Only an explicit owner selection replaces a GitLab issue's full assignee list.
     if (!editingTask.gitlabLinked || editingTask.owner !== original.owner || editingTask.gitlab_assignee_id !== original.gitlab_assignee_id) {
       Object.assign(changes, { owner: editingTask.owner, owner_name: editingTask.owner === "other" ? editingTask.owner_name.trim() : "",
@@ -717,10 +726,13 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
     if (task.status !== "todo") return "Só podes enviar tarefas abertas.";
     if (task.owner === "other" && !task.gitlab_assignee_id) return "Escolhe um utilizador GitLab para atribuir este ticket. Um nome escrito fica apenas na app.";
     if (!gitlabStatus?.enabled || gitlabStatus.read_only || !gitlabStatus.has_token) return "Ativa a sincronização e a escrita e configura o token GitLab.";
+    const repositoryId = publishRepository(task);
+    if (repositoryOptions.length > 1 && !repositoryId) return "Escolhe o repositório de destino.";
+    const repository = repositoryOptions.find((item) => item.id === Number(repositoryId)) || gitlabStatus;
     const assigned = tags.filter((tag) => task.tags?.includes(tag.id));
-    const invalid = (task.tags || []).filter((id) => !gitlabStatus.available_tag_ids?.includes(id));
+    const invalid = (task.tags || []).filter((id) => !repository.available_tag_ids?.includes(id));
     if (invalid.length) return `Estas labels não existem no GitLab: ${invalid.map((id) => tags.find((tag) => tag.id === id)?.name || `#${id}`).join(", ")}`;
-    const primaryLabels = gitlabStatus.primary_labels || [];
+    const primaryLabels = repository.primary_labels || [];
     if (primaryLabels.length && !assigned.some((tag) => primaryLabels.includes(tag.name))) return `Escolhe pelo menos uma etiqueta principal configurada: ${primaryLabels.join(", ")}.`;
     if (assigned.some((tag) => tag.name.includes(","))) return "A API GitLab não permite enviar labels com vírgulas.";
     return "";
@@ -729,7 +741,7 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
     if (busy || publishDisabledReason(task)) return;
     setActionResult("");
     await run(`publish-${task.id}`, async () => {
-      const saved = await api(`/tasks/${task.id}/publish/`, { method: "POST" });
+      const saved = await api(`/tasks/${task.id}/publish/`, { method: "POST", ...(publishRepository(task) ? { body: JSON.stringify({ repository_id: Number(publishRepository(task)) }) } : {}) });
       setActionResult(`Ticket #${saved.gitlab.issue_iid} criado no GitLab.`);
     });
   };
@@ -794,7 +806,7 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
               onChange={(event) => { const checked = event.target.checked; setSelectedIds((current) => checked ? [...new Set([...current, task.id])] : current.filter((id) => id !== task.id)); }}/>
             }
             <h3><ActionButton type="button" className="task-board-toggle" aria-expanded={expanded} aria-controls={expanded ? "task-board-detail" : undefined} disabled={Boolean(editingTask) || descriptionUploading} onClick={toggle}>{task.title}</ActionButton></h3>
-            <div className="task-board-summary"><div className="task-labels" hidden={isEditing}>{tags.filter((tag) => task.tags?.includes(tag.id)).map((tag) => <span className="label-chip" key={tag.id}><i style={{ backgroundColor: tag.color || "#6699cc" }}/>{tag.name}<ActionButton type="button" className="tag-remove" disabled={Boolean(busy)} aria-label={`Remover etiqueta ${tag.name}`} onClick={() => run(`tag-${task.id}`, () => api(`/tasks/${task.id}/`, { method: "PATCH", body: JSON.stringify({ tags: task.tags.filter((id) => id !== tag.id) }) }))}>{busy === `tag-${task.id}` ? <Spinner/> : "×"}</ActionButton></span>)}</div><small>{task.estimate_seconds > 0 && <span>Estimativa: {formatTrackedTime(task.estimate_seconds)} · </span>}{task.due_at && <span>Prazo: {formatDateTime(task.due_at)} · </span>}{(task.milestone || task.gitlab?.milestone) && <span>Milestone: {(task.milestone || task.gitlab?.milestone).title}</span>}</small></div>
+            <div className="task-board-summary"><div className="task-labels" hidden={isEditing}>{tags.filter((tag) => task.tags?.includes(tag.id)).map((tag) => <span className="label-chip" key={tag.id}><i style={{ backgroundColor: tag.color || "#6699cc" }}/>{tag.name}<ActionButton type="button" className="tag-remove" disabled={Boolean(busy)} aria-label={`Remover etiqueta ${tag.name}`} onClick={() => run(`tag-${task.id}-${tag.id}`, () => api(`/tasks/${task.id}/`, { method: "PATCH", body: JSON.stringify({ tags: task.tags.filter((id) => id !== tag.id) }) }))}><span aria-hidden="true">×</span></ActionButton></span>)}</div>{task.gitlab?.project_path && <small className="task-repository-origin">{task.gitlab.project_path} · #{task.gitlab.issue_iid}</small>}<small>{task.estimate_seconds > 0 && <span>Estimativa: {formatTrackedTime(task.estimate_seconds)} · </span>}{task.due_at && <span>Prazo: {formatDateTime(task.due_at)} · </span>}{(task.milestone || task.gitlab?.milestone) && <span>Milestone: {(task.milestone || task.gitlab?.milestone).title}</span>}</small></div>
           </article>;
         }
         return <article id={boardDetail ? undefined : column ? `task-${task.id}-column-${column.id ?? "unassigned"}` : `task-${task.id}`} data-task-id={boardDetail ? undefined : task.id} className={`card task ${alertClass} ${targetId === task.id ? "highlighted-segment" : ""}`} key={task.id}>
@@ -818,7 +830,9 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
           {isEditing ? <MarkdownEditor taskId={task.id} onError={onError} onUploadingChange={setDescriptionUploading} textareaClassName="task-description-input" aria-label="Descrição da tarefa" disabled={Boolean(busy)} value={editingTask.description} onChange={(event) => setEditingTask((current) => ({ ...current, description: event.target.value }))} placeholder="Descrição (opcional)"/> : task.description && <TaskDescription text={task.description} taskId={task.id}/>}
 
           
-          <div className="task-labels" hidden={isEditing}>{tags.filter((tag) => task.tags?.includes(tag.id)).map((tag) => <span className="label-chip" key={tag.id}><i style={{ backgroundColor: tag.color || "#6699cc" }}/>{tag.name}<ActionButton type="button" className="tag-remove" aria-label={`Remover etiqueta ${tag.name}`} disabled={Boolean(busy) || isEditing} onClick={() => run(`tag-${task.id}`, () => api(`/tasks/${task.id}/`, { method: "PATCH", body: JSON.stringify({ tags: task.tags.filter((id) => id !== tag.id) }) }))}>{busy === `tag-${task.id}` ? <Spinner/> : "×"}</ActionButton></span>)}</div>
+          {task.gitlab?.project_path && <small className="task-repository-origin">{task.gitlab.project_path} · #{task.gitlab.issue_iid}</small>}
+          {!task.gitlab && !isEditing && repositoryOptions.length > 1 && <label className="task-publish-repository">Publicar em<Select aria-label={`Repositório para publicar ${task.title}`} value={publishRepository(task) || ""} disabled={Boolean(busy)} onChange={(event) => setPublishingDestinations((current) => ({ ...current, [task.id]: event.target.value ? Number(event.target.value) : "" }))}><option value="">Escolher repositório</option>{repositoryOptions.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</Select></label>}
+          <div className="task-labels" hidden={isEditing}>{tags.filter((tag) => task.tags?.includes(tag.id)).map((tag) => <span className="label-chip" key={tag.id}><i style={{ backgroundColor: tag.color || "#6699cc" }}/>{tag.name}<ActionButton type="button" className="tag-remove" aria-label={`Remover etiqueta ${tag.name}`} disabled={Boolean(busy) || isEditing} onClick={() => run(`tag-${task.id}-${tag.id}`, () => api(`/tasks/${task.id}/`, { method: "PATCH", body: JSON.stringify({ tags: task.tags.filter((id) => id !== tag.id) }) }))}><span aria-hidden="true">×</span></ActionButton></span>)}</div>
           {gitlabStatus?.read_only === false && task.gitlab?.pending && <small className="sync-pending">Alterações locais pendentes de envio</small>}
           {task.gitlab && !isEditing && <GitLabTaskComment task={task} gitlabStatus={gitlabStatus} onError={onError} disabled={Boolean(busy)}/>}
           {task.gitlab && Object.keys(task.gitlab.conflicts).length > 0 && <div className="sync-conflict" role="alert"><strong>Conflito com o GitLab</strong><p>{Object.keys(task.gitlab.conflicts).join(", ")}</p>
@@ -844,6 +858,7 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
             {(task.evidence || task.source_segment || task.session) && <ReferenceInfo>{task.evidence && <span className="reference-text">{task.evidence}</span>}{(task.source_segment || task.session) && <ActionButton type="button" className="text-button" onClick={() => onOpenSource?.({ kind: "segment", meeting_id: task.source_meeting_id || task.session, segment_id: task.source_segment })}>Ver na reunião{task.source_start_ms != null ? ` · ${formatTranscriptTime(task.source_start_ms)}` : ""}</ActionButton>}</ReferenceInfo>}
           {isEditing && <fieldset className="task-edit-fields" disabled={Boolean(busy) || Boolean(task.gitlab && (!task.gitlab.active || task.gitlab.hidden))}>
             <div className="task-edit-organization-row">
+              {!task.gitlab && repositoryOptions.length > 1 && <label className="task-repository-field">Repositório de destino<Select aria-label="Repositório da tarefa" disabled={Boolean(busy)} value={editingTask.repository_id || ""} onChange={(event) => setEditingTask((current) => ({ ...current, repository_id: event.target.value ? Number(event.target.value) : "", milestone_id: null, owner: "self", owner_name: "", gitlab_assignee_id: null }))}><option value="">Sem destino GitLab</option>{repositoryOptions.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</Select></label>}
               <TaskOwnerPicker value={editingTask} gitlabLinked={Boolean(task.gitlab)} onChange={(changes) => setEditingTask((current) => ({ ...current, ...changes }))} members={members} disabled={Boolean(busy) || Boolean(task.gitlab && (!task.gitlab.active || task.gitlab.hidden || !gitlabStatus?.enabled || !gitlabStatus?.has_token || membersLoading || membersError))}/>
               {<label className="milestone-field">Milestone<Select aria-label="Milestone da tarefa" value={editingTask.milestone_id ?? ""} disabled={milestonesLoading || Boolean(milestonesError) || !gitlabStatus?.enabled || !gitlabStatus?.has_token} onChange={(event) => setEditingTask((current) => ({ ...current, milestone_id: event.target.value ? Number(event.target.value) : null }))}>
                 <option value="">{milestonesLoading ? "A consultar milestones…" : milestonesError ? "Erro ao consultar milestones" : "Sem milestone"}</option>
@@ -902,7 +917,7 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
       {taskSelectionControl}
     </div>
   </>;
-  const labelViewControls = showSections && <TaskViewSettings preferences={preferences} sections={sections} tags={tags}/>;
+  const labelViewControls = showSections && <TaskViewSettings preferences={preferences} sections={sections} tags={tags} onError={onError}/>;
   return <>
     {settingsFilters && <div className="organization-toolbar with-task-action"><Popup dismissOutside={false} className="filter-panel task-settings-panel">
       <summary>Filtros e configurações <span className="filter-indicator">{activeFilterCount || ""}</span></summary>
@@ -911,10 +926,11 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
     </Popup><TaskCreateButton formId={formId} open={showCreate} onClick={() => setShowCreate((value) => !value)}/></div>}
     {preferences.loading && <p role="status">A carregar vistas...</p>}
     {actionResult && <p className="task-action-result" role="status">{actionResult}</p>}
-    {((!showSections && !compactCreate) || showCreate) && <form id={formId} className="quick-task" onSubmit={createTask}>
+    {(!editingTask && ((!showSections && !compactCreate) || showCreate)) && <form id={formId} className="quick-task" onSubmit={createTask}>
       <label className="new-task-title">Título<input aria-label="Título da nova tarefa" autoFocus={showSections || compactCreate} value={title} onChange={(event) => setTitle(event.target.value)} placeholder="Adicionar uma tarefa…"/></label>
       <MarkdownEditor onError={onError} onUploadingChange={setDescriptionUploading} aria-label="Descrição da nova tarefa" rows={2} disabled={Boolean(busy)} value={description} onChange={(event) => setDescription(event.target.value)} placeholder="Descrição (opcional)"/>
       <div className="new-task-fields">
+        {repositoryOptions.length > 1 && <label>Repositório de destino<Select aria-label="Repositório da nova tarefa" value={newRepositoryId} disabled={Boolean(busy)} onChange={(event) => { setNewRepositoryId(event.target.value); setNewMilestone(""); setNewOwner({ owner: "self", owner_name: "", gitlab_assignee_id: null }); }}><option value="">Sem destino GitLab</option>{repositoryOptions.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</Select></label>}
         <label className="new-task-labels">Etiquetas<MultiSelect label="Etiquetas da nova tarefa" options={tags} value={newTags} disabled={Boolean(busy) || preferences.loading} onChange={setNewTags}/></label>
         <label className="milestone-field">Milestone<Select aria-label="Milestone da nova tarefa" value={newMilestone} disabled={Boolean(busy) || milestonesLoading || Boolean(milestonesError) || !gitlabStatus?.enabled || !gitlabStatus?.has_token} onChange={(event) => setNewMilestone(event.target.value)}><option value="">{milestonesLoading ? "A carregar…" : "Sem milestone"}</option>{milestones.map((item) => <option key={item.id} value={item.id}>{item.title}</option>)}</Select></label>
         <label>Data limite<DateTimePicker label="Data limite da nova tarefa" value={newDueAt} disabled={Boolean(busy)} onChange={(event) => setNewDueAt(event.target.value)}/></label>
@@ -1327,6 +1343,7 @@ export default function App() {
   const [gitlabStatus, setGitlabStatus] = useState(null), [gitlabBusy, setGitlabBusy] = useState(false);
   const [projectFilter, setProjectFilter] = useState(""), [tagFilter, setTagFilter] = useState(""), [participantFilter, setParticipantFilter] = useState(""), [dateFrom, setDateFrom] = useState(""), [dateTo, setDateTo] = useState("");
   const [searchLoading, setSearchLoading] = useState(false), [loadingMore, setLoadingMore] = useState(false);
+  const [repositoryRevision, setRepositoryRevision] = useState(0);
   const searchRequest = useRef(0), loadingMoreRequest = useRef(null);
   const searchParameters = useMemo(() => new URLSearchParams({
     q: query.trim(), project: projectFilter, tag: tagFilter, participant: participantFilter,
@@ -1370,12 +1387,15 @@ export default function App() {
     localStorage.setItem("keepDisplayAwake", String(keepDisplayAwake));
     window.notetaker?.setDisplayAwake(keepDisplayAwake);
   }, [keepDisplayAwake]);
+  const refreshGeneration = useRef(0);
   const refresh = useCallback(async () => {
+    const generation = ++refreshGeneration.current;
     try {
       // A failed secondary endpoint must not discard successfully loaded projects.
       const endpoints = ["tasks", "sessions", "summaries", "active-listening-logs", "task-sections", "projects", "tags", "notes", "speakers", "gitlab"];
       const setters = [setTasks, setSessions, setSummaries, setLogs, setTaskSections, setProjects, setTags, setNotes, setParticipants, setGitlabStatus];
       const loaded = await Promise.allSettled(endpoints.map((endpoint) => api(`/${endpoint}/`)));
+      if (generation !== refreshGeneration.current) return;
       loaded.forEach((result, index) => { if (result.status === "fulfilled") setters[index](result.value); });
       const failures = loaded.flatMap((result) => result.status === "rejected" ? [result.reason.message] : []);
       if (failures.length) {
@@ -1410,6 +1430,15 @@ export default function App() {
       }
     } catch (nextError) { setError(nextError.message); }
   }, []);  useEffect(() => { refresh(); }, [refresh]);
+  useEffect(() => {
+    const changed = () => {
+      searchRequest.current += 1; answerRequest.current += 1;
+      setResults(null); setChatAnswer(null); setAsking(false);
+      setRepositoryRevision((value) => value + 1); refresh();
+    };
+    window.addEventListener(REPOSITORIES_CHANGED, changed);
+    return () => window.removeEventListener(REPOSITORIES_CHANGED, changed);
+  }, [refresh]);
   useEffect(() => { const timer = setInterval(refresh, 5000); return () => clearInterval(timer); }, [refresh]);
   useEffect(() => { if (!notice) return undefined; const timer = setTimeout(() => setNotice(""), 30_000); return () => clearTimeout(timer); }, [notice]);
   // End only this job's processing notice, preserving newer unrelated notices.
@@ -1635,7 +1664,7 @@ export default function App() {
       }
     }, 250);
     return () => { searchRequest.current += 1; clearTimeout(timer); };
-  }, [searchParameters]);
+  }, [searchParameters, repositoryRevision]);
   // Append only to the same query/filter generation; stale page responses are ignored.
   const loadMoreSearch = async () => {
     if (!visibleResults?.has_more || searchLoading || loadingMoreRequest.current) return;
@@ -1737,13 +1766,20 @@ export default function App() {
     .sort((left, right) => (Date.parse(right.created_at) || 0) - (Date.parse(left.created_at) || 0) || right.id - left.id), [summaries]);
   const todayKey = localDateValue();
   const latestDaily = dailySummaries.find((item) => item.created_at && !Number.isNaN(Date.parse(item.created_at)) && localDateValue(new Date(item.created_at)) === todayKey);
-  const activeOrganizationFilterCount = [projectFilter, ...(view === "Reuniões" ? [] : [tagFilter]), ...(view === "Pesquisa" ? [participantFilter, dateFrom, dateTo] : [])].filter(Boolean).length;
+  const activeOrganizationFilterCount = [projectFilter, ...(view === "Reuniões" ? [] : [tagFilter]), ...(view === "Pesquisa" ? [participantFilter, dateFrom, dateTo] : [])].filter(Boolean).length + (gitlabStatus?.selected_repository_ids != null ? 1 : 0);
   const organizationFilters = <>
       <div className="search-filters">
+      <GitLabRepositoryPicker onError={setError}/>
       <label>Projeto<Select value={projectFilter} onChange={(event) => setProjectFilter(event.target.value)}><option value="">Todos</option>{projects.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</Select></label>
       {view !== "Reuniões" && <label>Etiqueta<Select value={tagFilter} onChange={(event) => setTagFilter(event.target.value)}><option value="">Todas</option>{tags.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</Select></label>}
       {view === "Pesquisa" && <><label>Participante<Select value={participantFilter} onChange={(event) => setParticipantFilter(event.target.value)}><option value="">Todos</option>{participants.map((item) => <option key={item.id} value={item.id}>{item.label} · {sessions.find((session) => session.id === item.session)?.title || "Reunião"}</option>)}</Select></label><label>Desde<DatePicker label="Desde" value={dateFrom} onChange={(event) => setDateFrom(event.target.value)}/></label><label>Até<DatePicker label="Até" value={dateTo} min={dateFrom} onChange={(event) => setDateTo(event.target.value)}/></label></>}
-      <ActionButton type="button" className="text-button" onClick={() => { setProjectFilter(""); setTagFilter(""); setParticipantFilter(""); setDateFrom(""); setDateTo(""); }}>Limpar filtros</ActionButton>
+      <ActionButton type="button" className="text-button" onClick={async () => {
+        setProjectFilter(""); setTagFilter(""); setParticipantFilter(""); setDateFrom(""); setDateTo("");
+        if (gitlabStatus?.selected_repository_ids != null) {
+          try { publishRepositories(await api("/gitlab/repositories/", { method: "PATCH", body: JSON.stringify({ selected_ids: null }) })); }
+          catch (error) { setError(error.message); }
+        }
+      }}>Limpar filtros</ActionButton>
     </div>  </>;
   return <main className="shell"><AISetupGuide {...ai} open={aiSetupOpen} onClose={() => setAISetupOpen(false)}/><aside><div className="brand"><img className="brand-mark" src={nexusSymbol} alt=""/><strong>Nexus AI</strong></div><nav>{VIEWS.map((item) => <ActionButton className={view === item ? "active" : ""} onClick={() => selectView(item)} key={item}>{item}</ActionButton>)}</nav><div className="sidebar-controls">
       <ActionButton type="button" className="sidebar-control" role="switch" aria-label="Escuta ativa" aria-checked={activeEnabled} disabled={captureBusy || Boolean(meetingCapture)} onClick={toggleActiveListening} title={meetingCapture ? "Reunião em curso" : activeListening ? "Escuta ativa" : "Captura pausada"}>

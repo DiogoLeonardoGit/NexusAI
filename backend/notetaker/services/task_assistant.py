@@ -166,6 +166,8 @@ def _task_context():
         owner=Task.Owner.SELF,
         status__in=[Task.Status.TODO, Task.Status.PENDING_CONFIRMATION],
     ).exclude(gitlab__hidden=True).exclude(gitlab__active=False)
+    from .gitlab_repositories import visible_tasks
+    tasks = visible_tasks(tasks)
     counts = tasks.aggregate(
         total_pending=Count("pk"),
         overdue=Count("pk", filter=Q(due_at__lt=now, due_is_ambiguous=False)),

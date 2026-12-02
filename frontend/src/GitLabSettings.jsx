@@ -4,6 +4,7 @@ import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { api } from "./api";
 import MultiSelect from "./MultiSelect";
 import Select from "./Select";
+import GitLabRepositoryPicker, { publishRepositories, useGitLabRepositories } from "./GitLabRepositoryPicker";
 
 const STATUS_CATEGORIES = [["pending", "Pendentes"], ["conflicts", "Conflitos"], ["hidden", "Ocultas"], ["inactive", "Sem atribuição / acesso"]];
 const FIELD_LABELS = { title: "Título", description: "Descrição", state: "Estado", labels: "Etiquetas", due_date: "Prazo", milestone_id: "Milestone", estimate_seconds: "Estimativa", start_date: "Data de início" };
@@ -27,6 +28,11 @@ export function LocalToGitLabIcon() {
 }
 
 export default function GitLabSettings({ onError, refresh }) {
+  const repositoryState = useGitLabRepositories(onError);
+  const [repositoryId, setRepositoryId] = useState(1);
+  const [newRepository, setNewRepository] = useState("");
+  const repositoryQuery = repositoryId === 1 ? "" : `?repository_id=${repositoryId}`;
+  const loadRequest = useRef(0);
   const [config, setConfig] = useState(null), [busy, setBusy] = useState(false);
   const [loadError, setLoadError] = useState("");
   const [draft, setDraft] = useState(null), [token, setToken] = useState("");
@@ -43,13 +49,13 @@ export default function GitLabSettings({ onError, refresh }) {
     const controller = new AbortController();
     let cancelled = false;
     setDetails((previous) => ({ category, loading: true, error: "", results: previous.category === category ? previous.results : [] }));
-    api(`/gitlab/tasks/?category=${category}`, { signal: controller.signal }).then((result) => {
+    api(`/gitlab/tasks/?category=${category}${repositoryId === 1 ? "" : `&repository_id=${repositoryId}`}`, { signal: controller.signal }).then((result) => {
       if (!cancelled) setDetails({ category, loading: false, results: result.results, error: "" });
     }).catch((error) => {
       if (!cancelled) setDetails({ category, loading: false, results: [], error: error.message });
     });
     return () => { cancelled = true; controller.abort(); };
-  }, [category, config, detailsRetry]);
+  }, [category, config, detailsRetry, repositoryId]);
   // A permission change hides the pending category without discarding queued edits.
   useEffect(() => {
     if (config?.read_only && category === "pending") setCategory(null);
@@ -63,35 +69,39 @@ export default function GitLabSettings({ onError, refresh }) {
   };
   // Keep a failed request distinct from the initial loading state.
   const load = useCallback(async () => {
+    const version = ++loadRequest.current;
     try {
-      const result = await api("/gitlab/");
+      const result = await api(`/gitlab/${repositoryQuery}`);
+      if (version !== loadRequest.current) return;
+      if (!result || typeof result.base_url !== "string") throw new Error("Configuração GitLab inválida.");
       setConfig(result);
       setDraft((previous) => previous || { base_url: result.base_url || "", project_path: result.project_path || "",
         primary_labels: result.primary_labels || [], start_label: result.start_label || "" });
       setConfigurationOpen((previous) => previous ?? !(result.base_url && result.project_path && result.has_token));
       setLoadError("");
     } catch (error) {
+      if (version !== loadRequest.current) return;
       setLoadError(error.message);
       throw error;
     }
-  }, []);
+  }, [repositoryQuery]);
   useEffect(() => {
     load().catch((error) => onError(error.message));
     const timer = setInterval(() => load().catch((error) => onError(error.message)), 10000);
-    return () => clearInterval(timer);
+    return () => { clearInterval(timer); loadRequest.current += 1; };
   }, [load, onError]);
   useEffect(() => {
     if (!config?.has_token || !config.base_url || !config.project_path) return;
     const controller = new AbortController();
     let cancelled = false;
     setLabelsLoading(true); setLabelsError("");
-    api("/gitlab/labels/", { signal: controller.signal }).then((labels) => {
+    api(`/gitlab/labels/?repository_id=${repositoryId}`, { signal: controller.signal }).then((labels) => {
       if (!Array.isArray(labels)) throw new Error("Lista de etiquetas inválida.");
       if (!cancelled) setLabelCatalogue({ connection: `${config.base_url}/${config.project_path}`, labels });
     }).catch((error) => { if (!cancelled) setLabelsError(error.message); })
       .finally(() => { if (!cancelled) setLabelsLoading(false); });
     return () => { cancelled = true; controller.abort(); };
-  }, [config?.base_url, config?.project_path, config?.has_token]);
+  }, [config?.base_url, config?.project_path, config?.has_token, repositoryId]);
   const run = async (operation) => {
     if (busy) return;
     setBusy(true);
@@ -127,7 +137,7 @@ export default function GitLabSettings({ onError, refresh }) {
     setBusy(true); setSavedMessage(""); setLabelsError("");
     try {
       const result = await api("/gitlab/check/", { method: "POST", body: JSON.stringify({
-        base_url: draft.base_url.trim(), project_path: draft.project_path.trim(),
+        repository_id: repositoryId, base_url: draft.base_url.trim(), project_path: draft.project_path.trim(),
         ...(!config.has_token ? { token: token.trim() } : {}),
       }) });
       setLabelCatalogue({ connection: connectionKey, labels: result.labels });
@@ -142,6 +152,28 @@ export default function GitLabSettings({ onError, refresh }) {
       <div className="gitlab-settings-badges"><span className={`gitlab-connection-badge ${config.enabled ? "is-enabled" : ""}`}><i aria-hidden="true"/>{config.enabled ? "Sincronização ativa" : "Sincronização desativada"}</span><span className="gitlab-mode-badge">{config.read_only ? "Só leitura" : "Escrita automática"}</span></div>
     </div>
 
+    <section className="gitlab-repositories">
+      {repositoryState.repositories.length > 0 && <label>Repositório a configurar<Select aria-label="Repositório a configurar" value={repositoryId} disabled={busy} onChange={(event) => {
+        setDraft(null); setConfig(null); setCategory(null); setConfigurationOpen(true); setRepositoryId(Number(event.target.value));
+      }}>{repositoryState.repositories.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</Select></label>}
+      <GitLabRepositoryPicker onError={onError}/>
+      <form className="gitlab-repository-add" onSubmit={async (event) => {
+        event.preventDefault(); if (busy || !newRepository.trim()) return;
+        setBusy(true);
+        try {
+          const value = await api("/gitlab/repositories/", { method: "POST", body: JSON.stringify({ project_path: newRepository.trim() }) });
+          publishRepositories(value); setNewRepository("");
+          const added = value.repositories.at(-1);
+          if (config.enabled) await api(`/gitlab/sync/?repository_id=${added.id}`, { method: "POST" });
+          setDraft(null); setConfig(null); setCategory(null); setRepositoryId(added.id); setConfigurationOpen(true);
+          await refresh();
+        } catch (error) { onError(error.message); }
+        finally { setBusy(false); }
+      }}>
+        <label>Adicionar repositório<input value={newRepository} disabled={busy || !config.has_token} maxLength={500} placeholder="grupo/outro-projeto" onChange={(event) => setNewRepository(event.target.value)}/></label>
+        <ActionButton type="submit" className="secondary-action" disabled={busy || !config.has_token || !newRepository.trim()}>Ligar repositório</ActionButton>
+      </form>
+    </section>
     <dl className="gitlab-connection-details">
       <div><dt>Projeto</dt><dd><strong>{projectName}</strong><span>{config.base_url.replace(/^https?:\/\//, "")}/{config.project_path}</span></dd></div>
       <div><dt>Conta</dt><dd><strong>{config.username || "Não autenticada"}</strong><span>Conta identificada pelo token GitLab</span></dd></div>
@@ -154,18 +186,18 @@ export default function GitLabSettings({ onError, refresh }) {
       event.preventDefault();
       if (!connectionComplete) return;
       run(async () => {
-        const saved = await api("/gitlab/", { method: "PATCH", body: JSON.stringify({ base_url: draft.base_url.trim(), project_path: draft.project_path.trim(),
+        const saved = await api(`/gitlab/${repositoryQuery}`, { method: "PATCH", body: JSON.stringify({ base_url: draft.base_url.trim(), project_path: draft.project_path.trim(),
           primary_labels: draft.primary_labels, start_label: draft.start_label }) });
         setConfig(saved);
         setDraft({ base_url: saved.base_url || "", project_path: saved.project_path || "",
           primary_labels: saved.primary_labels || [], start_label: saved.start_label || "" });
-        if (connectionChanged && config.has_token && window.notetaker?.saveGitLabToken) await window.notetaker.saveGitLabToken("");
+        if (repositoryId === 1 && connectionChanged && config.has_token && window.notetaker?.saveGitLabToken) await window.notetaker.saveGitLabToken("");
         if (!config.has_token && token.trim()) await saveToken(token.trim());
-        setSavedMessage(connectionChanged && config.has_token ? "Configuração guardada. Introduz um token para esta ligação." : "Configuração guardada.");
+        setSavedMessage(repositoryId === 1 && connectionChanged && config.has_token ? "Configuração guardada. Introduz um token para esta ligação." : "Configuração guardada.");
       });
     }}>
       <fieldset disabled={busy}>
-        <label>Servidor GitLab<input type="url" required value={draft.base_url} placeholder="https://gitlab.example.com" onChange={(event) => { setDraft({ ...draft, base_url: event.target.value }); setSavedMessage(""); }}/></label>
+        <label>Servidor GitLab<input type="url" required readOnly={repositoryId !== 1} value={draft.base_url} placeholder="https://gitlab.example.com" onChange={(event) => { setDraft({ ...draft, base_url: event.target.value }); setSavedMessage(""); }}/></label>
         <label>Caminho do projeto<input required maxLength={500} value={draft.project_path} placeholder="grupo/projeto" onChange={(event) => { setDraft({ ...draft, project_path: event.target.value }); setSavedMessage(""); }}/></label>
         <details><summary>Regras de etiquetas</summary>
           <label>Etiquetas principais obrigatórias (opcional)<MultiSelect options={labelOptions} value={draft.primary_labels}

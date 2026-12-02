@@ -98,10 +98,11 @@ def normalize_base_url(value):
     return f"https://{hostname}" + (f":{port}" if port and port != 443 else "")
 
 
-def workflow():
+def workflow(config=None):
     """Return optional project-specific label rules; a fresh installation has none."""
     from notetaker.models import AppSetting
-    value = AppSetting.objects.filter(key=WORKFLOW_SETTING).values_list("value", flat=True).first()
+    from .gitlab_repositories import workflow_key
+    value = AppSetting.objects.filter(key=workflow_key(config)).values_list("value", flat=True).first()
     return value if isinstance(value, dict) else {"primary_labels": [], "start_label": ""}
 
 
@@ -251,6 +252,10 @@ class GitLabClient:
                 raise GitLabError("Consulta de configuração GitLab inválida.")
         else:
             self.connection.refresh_from_db(fields=["enabled"])
+            if self.connection.pk != 1:
+                from notetaker.models import GitLabConnection
+                if not GitLabConnection.objects.filter(pk=1, enabled=True).exists():
+                    raise GitLabDisabled("Sincronizacao desativada.")
             if not self.connection.enabled:
                 raise GitLabDisabled("Sincronização desativada.")
         # GraphQL reads use POST too; only explicit query documents are read-only.
@@ -384,7 +389,7 @@ class GitLabClient:
         """Recover the latest addition of the optional start-date label."""
         from django.utils import timezone
         from django.utils.dateparse import parse_datetime
-        start_label = workflow().get("start_label", "")
+        start_label = workflow(self.connection).get("start_label", "")
         if not start_label:
             return None
         dates = []

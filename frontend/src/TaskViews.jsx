@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { api } from "./api";
 import MultiSelect from "./MultiSelect";
 import Select from "./Select";
+import GitLabRepositoryPicker from "./GitLabRepositoryPicker";
 
 export const DEFAULT_FILTERS = [
   { id: "todo", name: "A fazer", status: "open", owner: "all" },
@@ -64,7 +65,7 @@ export function useTaskPreferences(onError) {
 }
 
 /** Edit both columns and quick filters using the same supported task criteria. */
-export default function TaskViewSettings({ preferences, sections = [], tags = [] }) {
+export default function TaskViewSettings({ preferences, sections = [], tags = [], onError }) {
   const current = preferences.value || {};
   const [draft, setDraft] = useState(null);
   const config = draft || { ...current, views: current.views || initialViews(sections), filters: current.filters || DEFAULT_FILTERS };
@@ -78,6 +79,7 @@ export default function TaskViewSettings({ preferences, sections = [], tags = []
     [items[index], items[target]] = [items[target], items[index]]; change({ [key]: items });
   };
   return <section className="task-view-settings"><h3>Vistas e filtros de tarefas</h3>
+    <GitLabRepositoryPicker onError={onError}/>
     {preferences.loading ? <p role="status">A carregar configurações…</p> : preferences.loadError ? <p role="alert">{preferences.loadError} <ActionButton type="button" onClick={preferences.retry}>Tentar novamente</ActionButton></p> : <>
       <label>Etiquetas predefinidas para novas tarefas<MultiSelect label="Etiquetas predefinidas para novas tarefas" options={tags} value={config.defaultTags || []} onChange={(defaultTags) => change({ defaultTags })}/></label>
       <label>Excluir etiquetas globalmente<MultiSelect label="Tags excluídas globalmente" options={tags} value={config.excludedTags || []} onChange={(excludedTags) => change({ excludedTags })}/></label>

@@ -86,7 +86,7 @@ export default function OutlookCalendar({ onPrepare, onError, target }) {
         ]);
         if (controller.signal.aborted) return;
         setEvents(items); setStatus(connection); setError("");
-        if (needsSync && connection?.connected && !connection.busy) {
+        if (needsSync && connection?.connected && connection.enabled && !connection.busy) {
           setBusy("sync");
           await window.notetaker.syncOutlook(range);
           needsSync = false;
@@ -127,10 +127,11 @@ export default function OutlookCalendar({ onPrepare, onError, target }) {
   };
   return <article className="card outlook-calendar">
     <div className="outlook-calendar-heading"><h2>Calendário Outlook</h2>
-      <div className="calendar-actions"><ActionButton type="button" className="text-button" aria-expanded={!collapsed} onClick={() => { localStorage.setItem("outlookCalendarCollapsed", String(!collapsed)); setCollapsed(!collapsed); }}>{collapsed ? "Expandir calendário" : "Recolher calendário"}</ActionButton><ActionButton type="button" className="secondary-action" disabled={!status?.connected || Boolean(busy) || status?.busy} onClick={refresh}>{busy === "sync" ? "A sincronizar…" : "Atualizar"}</ActionButton></div>
+      <div className="calendar-actions"><ActionButton type="button" className="text-button" aria-expanded={!collapsed} onClick={() => { localStorage.setItem("outlookCalendarCollapsed", String(!collapsed)); setCollapsed(!collapsed); }}>{collapsed ? "Expandir calendário" : "Recolher calendário"}</ActionButton><ActionButton type="button" className="secondary-action" disabled={!status?.connected || !status?.enabled || Boolean(busy) || status?.busy} onClick={refresh}>{busy === "sync" ? "A sincronizar…" : "Atualizar"}</ActionButton></div>
     </div>
     {!collapsed && <>
     {!status?.connected && <p>Liga a conta Outlook nas Definições para sincronizar o calendário.</p>}
+    {status?.connected && !status.enabled && <p>Integração Outlook desativada. Estás a consultar o calendário guardado.</p>}
     {(error || status?.error) && <p role="alert">{error || status.error}</p>}
     <div className="outlook-calendar-layout"><div className="outlook-calendar-month">
     <div className="outlook-calendar-navigation calendar-navigation">

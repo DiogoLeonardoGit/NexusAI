@@ -362,10 +362,13 @@ class TaskSerializer(serializers.ModelSerializer):
         """Create the task, local milestone plan, destination labels and reminder atomically."""
         from .services.task_defaults import apply_task_defaults
         with transaction.atomic():
+            repository_id = validated_data.pop("_repository_id", None)
             reminder_offset = validated_data.pop("reminder_offset_minutes", None)
             planning = validated_data.pop("_local_milestone", None)
             validated_data.pop("milestone_id", None)
             task = super().create(validated_data)
+            if repository_id is not None:
+                AppSetting.objects.create(key=f"task_gitlab_repository_{task.pk}", value=repository_id)
             apply_task_defaults(task)
             if planning:
                 AppSetting.objects.create(key=f"task_milestone_{task.pk}", value=planning)
@@ -374,6 +377,8 @@ class TaskSerializer(serializers.ModelSerializer):
             return task
 
     gitlab_assignee_id = serializers.IntegerField(min_value=1, allow_null=True, required=False)
+    repository_id = serializers.IntegerField(min_value=1, allow_null=True, required=False, write_only=True)
+    gitlab_repository_id = serializers.SerializerMethodField()
     milestone_id = serializers.IntegerField(min_value=1, allow_null=True, required=False, write_only=True)
     milestone = serializers.SerializerMethodField()
     # Project is derived from the meeting; the legacy model field is not exposed.
@@ -398,6 +403,10 @@ class TaskSerializer(serializers.ModelSerializer):
         if value % 60:
             raise serializers.ValidationError("Define a estimativa em minutos inteiros.")
         return value
+
+    def get_gitlab_repository_id(self, instance):
+        from .services.gitlab_repositories import destination_id
+        return destination_id(instance)
 
     def get_time_tracking(self, instance):
         """Combine confirmed remote totals with pending increments without double counting.
@@ -432,6 +441,7 @@ class TaskSerializer(serializers.ModelSerializer):
         if milestone_id and (not milestone or milestone.get("id") != milestone_id):
             milestone = {"id": milestone_id, "title": f"#{milestone_id}"}
         return {"web_url": link.web_url, "issue_iid": link.issue_iid, "project_id": link.project_id,
+                "repository_id": link.connection_id, "project_path": link.connection.project_path,
                 "assignees": planning.get("assignees", []),
                 "start_date": planning.get("start_date"), "milestone": milestone if milestone_id else None,
                 "active": link.active, "hidden": link.hidden, "pending": bool(link.pending) or any(
@@ -454,6 +464,12 @@ class TaskSerializer(serializers.ModelSerializer):
         return {"id": planning["id"], "title": planning["title"]} if planning else None
 
     def validate(self, attrs):
+        from .services.gitlab_repositories import destination
+        if "repository_id" in attrs:
+            identifier = attrs.pop("repository_id")
+            if identifier is None and self.instance and hasattr(self.instance, "gitlab"):
+                raise serializers.ValidationError("Não podes remover o repositório de um issue importado.")
+            attrs["_repository_id"] = destination(self.instance, identifier).pk if identifier is not None else None
         if "milestone_id" in attrs:
             local = self.instance is None or not hasattr(self.instance, "gitlab")
             milestone_id = attrs["milestone_id"]
@@ -462,7 +478,7 @@ class TaskSerializer(serializers.ModelSerializer):
             if milestone_id is not None:
                 from .services import gitlab
                 from .services.gitlab_sync import connection
-                config = connection() if local else self.instance.gitlab.connection
+                config = destination(self.instance, attrs.get("_repository_id")) if local else self.instance.gitlab.connection
                 try:
                     if not config.enabled or not gitlab.has_token():
                         raise gitlab.GitLabError("Ativa a sincronização GitLab para escolher uma milestone.")
@@ -550,7 +566,8 @@ class TaskSerializer(serializers.ModelSerializer):
         from .services import gitlab
         from .services.gitlab_sync import connection
         try:
-            config = connection()
+            from .services.gitlab_repositories import destination
+            config = destination(self.instance, attrs.get("_repository_id"))
             client = gitlab.GitLabClient(config)
             project_id = config.project_id or client.project()["id"]
             person = next((item for item in client.members(project_id) if item["id"] == assignee_id), None)
@@ -583,6 +600,16 @@ class TaskSerializer(serializers.ModelSerializer):
             except gitlab.GitLabError as exc:
                 raise serializers.ValidationError(str(exc)) from exc
         with sync_lock, transaction.atomic():
+            if "_repository_id" in validated_data:
+                repository_id = validated_data.pop("_repository_id")
+                if not hasattr(instance, "gitlab"):
+                    from .services.gitlab_repositories import destination_id
+                    if repository_id != destination_id(instance):
+                        AppSetting.objects.filter(key=f"task_milestone_{instance.pk}").delete()
+                    if repository_id is None:
+                        AppSetting.objects.filter(key=f"task_gitlab_repository_{instance.pk}").delete()
+                    else:
+                        AppSetting.objects.update_or_create(key=f"task_gitlab_repository_{instance.pk}", defaults={"value": repository_id})
             reminder_offset = validated_data.pop("reminder_offset_minutes", None)
             time_entry = validated_data.pop("time_entry", None)
             if "_local_milestone" in validated_data:
@@ -608,7 +635,7 @@ class TaskSerializer(serializers.ModelSerializer):
                 instance.save(update_fields=["completed_at"])
                 if instance.status == "done":
                     # Remove only task memberships; keep the reusable label catalogue.
-                    instance.tags.remove(*instance.tags.filter(name__in=workflow().get("primary_labels", [])))
+                    instance.tags.remove(*instance.tags.filter(name__in=workflow(instance.gitlab.connection if hasattr(instance, "gitlab") else None).get("primary_labels", [])))
                     instance.reminders.update(status=Reminder.Status.CANCELLED)
             if reminder_offset is not None:
                 instance.due_is_ambiguous = False
