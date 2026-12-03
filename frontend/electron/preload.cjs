@@ -3,6 +3,7 @@ const { contextBridge, ipcRenderer } = require("electron");
 
 contextBridge.exposeInMainWorld("notetaker", {
   outlookStatus: () => ipcRenderer.invoke("outlook:status"),
+  openOutlookMeeting: (id) => ipcRenderer.invoke("outlook:open", id),
   setOutlookEnabled: (enabled) => ipcRenderer.invoke("outlook:enabled", enabled),
   configureOutlook: (value) => ipcRenderer.invoke("outlook:configure", value),
   connectOutlook: () => ipcRenderer.invoke("outlook:connect"),

@@ -46,7 +46,7 @@ function imageDimension(attributes, name) {
 }
 
 // Group adjacent Markdown images; text between galleries keeps its original order.
-export default function GitLabCommentBody({ taskId, text = "", className = "gitlab-comment-body" }) {
+export default function GitLabCommentBody({ taskId, text = "", className = "gitlab-comment-body", localImagesOnly = false }) {
   const pattern = /!\[([^\]\n]*)\]\((<[^<>\n]+>|(?:[^\s<>()]|\([^()\s]*\))+)(?:\s+"[^"\n]*")?\)(?:\{([^{}\n]*)\})?/g;
   // Markdown image examples inside code must stay text rather than trigger downloads.
   const codeRanges = Array.from(text.matchAll(/(?<fence>^ {0,3}(?<marker>`{3,}|~{3,})[^\n]*\n[\s\S]*?^ {0,3}\k<marker>[`~]*[ \t]*(?=\n|$))|(?<inline>`+)[^`]*?\k<inline>/gm),
@@ -61,12 +61,14 @@ export default function GitLabCommentBody({ taskId, text = "", className = "gitl
   };
   for (const match of text.matchAll(pattern)) {
     if (codeRanges.some(([from, to]) => match.index >= from && match.index < to)) continue;
+    const source = match[2].replace(/^<|>$/g, "");
+    // Notes only load private local attachments; remote task images require a task identity.
+    if (localImagesOnly && !/^\/task-images\/[a-f0-9]{32}\.(png|jpg|gif|webp)$/.test(source)) continue;
     const between = text.slice(start, match.index);
     if (between.trim()) {
       flushGallery();
       parts.push(<MarkdownBody key={`text-${match.index}`} text={between.replace(/^\n+|\n+$/g, "")}/>);
     }
-    const source = match[2].replace(/^<|>$/g, "");
     gallery.push(<CommentImage key={`${match.index}-${source}`} taskId={taskId} source={source} alt={match[1]}
       width={imageDimension(match[3], "width")} height={imageDimension(match[3], "height")}/>);
     start = match.index + match[0].length;

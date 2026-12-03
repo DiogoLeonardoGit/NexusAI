@@ -2,6 +2,21 @@ import { formatDateTime } from "./dates";
 import ActionButton from "./ActionButton";
 import { useEffect, useRef, useState } from "react";
 
+/** Match the integration heading style with a decorative Outlook icon. */
+function OutlookHeading({ title = "Calendário Outlook" }) {
+  return <div className="outlook-settings-brand"><h3>{title}</h3><span className="outlook-brand-icon" aria-hidden="true">
+    <svg className="outlook-icon" viewBox="0 0 32 32" focusable="false">
+      <rect x="12" y="2" width="18" height="24" rx="2" fill="#0078d4"/>
+      <path fill="#28a8ea" d="M12 7h9v8h-9z"/><path fill="#50d9ff" d="M21 7h9v8h-9z"/>
+      <path fill="#1490df" d="M12 15h9v8h-9z"/><path fill="#0078d4" d="M21 15h9v8h-9z"/>
+      <path fill="#0078d4" d="M8 13h23v15a2 2 0 0 1-2 2H10a2 2 0 0 1-2-2z"/>
+      <path fill="#28a8ea" d="m8 13 11.5 9L31 13v15a2 2 0 0 1-2 2H10a2 2 0 0 1-2-2z"/>
+      <rect x="1" y="8" width="17" height="20" rx="2" fill="#106ebe"/>
+      <ellipse cx="9.5" cy="18" rx="4" ry="5.5" fill="none" stroke="#fff" strokeWidth="2.3"/>
+    </svg>
+  </span></div>;
+}
+
 export default function OutlookSettings({ onError }) {
   const [status, setStatus] = useState(null);
   const [clientId, setClientId] = useState("");
@@ -32,12 +47,12 @@ export default function OutlookSettings({ onError }) {
       if (version === actionVersion.current) { onError(error.message); setStatus(await window.notetaker.outlookStatus()); }
     } finally { if (version === actionVersion.current) setBusy(""); }
   };
-  if (!window.notetaker?.outlookStatus) return <article className="card outlook-settings"><h3>Outlook</h3><p>A ligação ao Outlook está disponível na aplicação de desktop.</p></article>;
+  if (!window.notetaker?.outlookStatus) return <article className="card outlook-settings"><OutlookHeading title="Outlook"/><p>A ligação ao Outlook está disponível na aplicação de desktop.</p></article>;
   const changed = clientId.trim() !== status?.client_id || tenant.trim() !== status?.tenant;
   return <article className="card outlook-settings" aria-busy={Boolean(busy) || Boolean(status?.busy)}>
-    <h3>Calendário Outlook</h3>
+    <OutlookHeading/>
     <p>Acesso apenas de leitura ao Outlook. As reuniões preparadas e as notas são guardadas nesta aplicação.</p>
-    <p>Liga o calendário para preparar notas e receber avisos 5 minutos antes e à hora de início. Os avisos funcionam com a aplicação aberta, mesmo minimizada.</p>
+    <p>Liga o calendário para preparar notas e receber até dois avisos configuráveis por reunião. Por predefinição, os avisos são emitidos 5 minutos antes e à hora de início, com a aplicação aberta, mesmo minimizada.</p>
     <p>{status?.connected ? `Conta ligada: ${status.name}` : "Nenhuma conta ligada."}</p>
     {status?.connected && <p role="status">{status.enabled ? "Integração ativa: sincronização e avisos ligados." : "Integração desativada. A conta, o calendário guardado e as notas foram preservados."}</p>}
     <form onSubmit={(event) => { event.preventDefault(); run("configure", () => window.notetaker.configureOutlook({ client_id: clientId.trim(), tenant: tenant.trim() }), "Configuração guardada. Podes ligar a conta."); }}>

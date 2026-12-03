@@ -23,6 +23,7 @@ from .models import (
     CaptureSession,
     Note,
     OutlookEvent,
+    OutlookSeries,
     Project,
     Tag,
     GitLabConnection,
@@ -221,8 +222,9 @@ def gitlab_settings(request):
                             or AppSetting.objects.filter(key__startswith="gitlab_publish_task_").exists()):
                 raise ValidationError({"detail": "Esta ligação já tem dados GitLab. Não é possível trocar de servidor ou projeto sem separar os dados existentes."})
             enabled = request.data.get("enabled", False if changed and config.pk == 1 else config.enabled)
-            if enabled and "enabled" in request.data and (not base_url or not project_path or changed or not gitlab.has_token()):
-                raise ValidationError({"detail": "Guarda o servidor, o projeto e um token antes de ativar a sincronização."})
+            from .services.gitlab_repositories import repositories
+            if enabled and "enabled" in request.data and (not base_url or not repositories().exists() or changed or not gitlab.has_token()):
+                raise ValidationError({"detail": "Guarda o servidor e um token e liga um repositório antes de ativar a sincronização."})
             with transaction.atomic():
                 if changed:
                     config.user_id = config.project_id = None
@@ -236,7 +238,7 @@ def gitlab_settings(request):
                     config.enabled = True
                     config.save(update_fields=["enabled"])
                 if "write_enabled" in request.data or (changed and config.pk == 1):
-                    AppSetting.objects.update_or_create(key=gitlab.WRITE_SETTING, defaults={"value": False if changed else request.data["write_enabled"]})
+                    AppSetting.objects.update_or_create(key=gitlab.write_setting(config), defaults={"value": False if changed else request.data["write_enabled"]})
                 if {"primary_labels", "start_label"} & set(request.data):
                     AppSetting.objects.update_or_create(key=workflow_key(config), defaults={"value": rules})
             if changed and config.pk == 1:
@@ -244,7 +246,7 @@ def gitlab_settings(request):
     groups = _gitlab_status_groups(config if request.query_params.get("repository_id") else None)
     from .services.gitlab_repositories import repositories, selection, metadata
     return Response({"id": config.pk, "base_url": config.base_url, "project_path": config.project_path, "enabled": connection().enabled,
-                     "read_only": not gitlab.writes_enabled(), "has_token": gitlab.has_token(),
+                     "read_only": not gitlab.writes_enabled(config), "has_token": gitlab.has_token(),
                      "repositories": [metadata(item) for item in repositories()], "selected_repository_ids": selection(),
                      **gitlab.workflow(config),
                      "username": config.username, "last_sync_at": config.last_sync_at, "error": config.error,
@@ -252,22 +254,28 @@ def gitlab_settings(request):
                      "available_tag_ids": list(config.gitlablabel_set.filter(project_id=config.project_id, available=True).values_list("tag_id", flat=True))})
 
 
-@api_view(["GET", "POST", "PATCH"])
+@api_view(["GET", "POST", "PATCH", "DELETE"])
 def gitlab_repositories(request):
     """Manage same-instance repositories and a persistent selection without deleting issue history."""
     from .services import gitlab
     from .services.gitlab_sync import connection, sync_lock
-    from .services.gitlab_repositories import repositories, selection, save_selection, metadata
-    with sync_lock:
+    from .services.gitlab_repositories import repositories, repository, selection, save_selection, metadata, detach, detached_ids, DETACHED_KEY
+    attached = None
+    with sync_lock, transaction.atomic():
         if request.method == "PATCH":
             if set(request.data) != {"selected_ids"}:
                 raise ValidationError("Indica selected_ids, ou null para todos os repositórios.")
             save_selection(request.data["selected_ids"])
+        elif request.method == "DELETE":
+            if set(request.data) != {"repository_id"} or type(request.data["repository_id"]) is not int:
+                raise ValidationError("Indica apenas o repositório a desvincular.")
+            config = repository(request.data["repository_id"], required=True)
+            detach(config)
         elif request.method == "POST":
             if set(request.data) != {"project_path"}:
                 raise ValidationError("Indica apenas o caminho do novo repositório.")
             primary = connection()
-            if not primary.base_url or not primary.project_path or not gitlab.has_token():
+            if not primary.base_url or not gitlab.has_token():
                 raise ValidationError("Configura primeiro o servidor e o token GitLab.")
             try:
                 client, _ = _gitlab_setup_client({"project_path": request.data["project_path"]})
@@ -280,11 +288,23 @@ def gitlab_repositories(request):
                 raise ValidationError("Este repositório já está configurado.")
             if repositories().count() >= 100:
                 raise ValidationError("Podes configurar até 100 repositórios.")
-            GitLabConnection.objects.create(
-                base_url=primary.base_url, project_path=project["path_with_namespace"], project_id=project["id"],
-                user_id=user["id"], username=user["username"], enabled=True,
-            )
-        return Response({"selected_ids": selection(), "repositories": [metadata(config) for config in repositories()]})
+            # Reuse an archived remote identity rather than importing a second copy of its tasks.
+            config = GitLabConnection.objects.filter(base_url=primary.base_url, project_id=project["id"]).first()
+            existing = config is not None
+            if config:
+                gitlab.validate_identity(config, user)
+                AppSetting.objects.update_or_create(key=DETACHED_KEY, defaults={"value": [identifier for identifier in detached_ids() if identifier != config.pk]})
+            elif not primary.project_path:
+                config = primary
+            else:
+                config = GitLabConnection(base_url=primary.base_url, enabled=True)
+            config.project_path, config.project_id = project["path_with_namespace"], project["id"]
+            config.user_id, config.username = user["id"], user["username"]
+            config.save()
+            if not existing:
+                AppSetting.objects.get_or_create(key=gitlab.write_setting(config), defaults={"value": False})
+            attached = config.pk
+        return Response({"selected_ids": selection(), "repositories": [metadata(config) for config in repositories()], "attached_id": attached})
 
 
 @api_view(["POST"])
@@ -442,8 +462,8 @@ class CaptureSessionViewSet(viewsets.ModelViewSet):
         """Start an existing prepared meeting without replacing its notes or title."""
         with transaction.atomic():
             meeting = self.get_object()
-            if hasattr(meeting, "outlook_event") and meeting.outlook_event.cancelled:
-                raise ValidationError("A reunião foi cancelada no Outlook.")
+            if hasattr(meeting, "outlook_event") and not outlook_sync.event_available(meeting.outlook_event):
+                raise ValidationError("A reunião foi cancelada, removida ou recusada no Outlook.")
             updated = CaptureSession.objects.filter(pk=meeting.pk, status=CaptureSession.Status.SCHEDULED).update(
                 status=CaptureSession.Status.ACTIVE, started_at=timezone.now(), ended_at=None,
             )
@@ -909,9 +929,8 @@ class TaskViewSet(viewsets.ModelViewSet):
         if owner:
             queryset = queryset.filter(owner=owner)
         if self.action == "list":
-            queryset = queryset.exclude(gitlab__hidden=True).exclude(gitlab__active=False)
-            from .services.gitlab_repositories import visible_tasks
-            queryset = visible_tasks(queryset)
+            from .services.gitlab_repositories import available_tasks, visible_tasks
+            queryset = visible_tasks(available_tasks(queryset))
         # Dated tasks come first; missing deadlines fall back to newest creation.
         return queryset.order_by(F("due_at").asc(nulls_last=True), "-created_at", "-pk")
 
@@ -998,12 +1017,13 @@ class TaskViewSet(viewsets.ModelViewSet):
     def _comment_client(self, task, *, allow_writes=True):
         """Check visibility and credentials; require write opt-in only for submissions."""
         from .services import gitlab
+        from .services.gitlab_sync import check_enabled
         if not hasattr(task, "gitlab") or not task.gitlab.active or task.gitlab.hidden:
             raise ValidationError({"detail": "Só podes comentar tarefas ativas ligadas ao GitLab."})
         link = task.gitlab
-        if not link.connection.enabled or not gitlab.has_token():
+        if not check_enabled(link.connection) or not gitlab.has_token():
             raise ValidationError({"detail": "Ativa a sincronização e configura o token GitLab."})
-        if allow_writes and not gitlab.writes_enabled():
+        if allow_writes and not gitlab.writes_enabled(link.connection):
             raise ValidationError({"detail": "Ativa a sincronização e a escrita e configura o token GitLab."})
         client = gitlab.GitLabClient(link.connection, allow_writes=allow_writes)
         user = client.get("/user")
@@ -1066,9 +1086,10 @@ class TaskViewSet(viewsets.ModelViewSet):
     def time_entries(self, request, pk=None):
         """Append validated time independently of estimates; linked records queue delivery."""
         task = self.get_object()
+        from .services.gitlab_repositories import is_detached
         if request.method == "GET":
             return Response(TaskTimeEntrySerializer(task.time_entries.all(), many=True).data)
-        if hasattr(task, "gitlab") and (task.gitlab.hidden or not task.gitlab.active):
+        if hasattr(task, "gitlab") and (task.gitlab.hidden or (not task.gitlab.active and not is_detached(task.gitlab.connection))):
             return Response({"detail": "Esta tarefa não está disponível para registar tempo."}, status=400)
         if not isinstance(request.data, dict) or set(request.data) != {"duration_seconds"}:
             return Response({"detail": "Indica apenas duration_seconds, em minutos inteiros positivos."}, status=400)
@@ -1076,7 +1097,7 @@ class TaskViewSet(viewsets.ModelViewSet):
         # Recheck task availability under the same lock used by synchronization.
         with sync_lock, transaction.atomic():
             task = self.get_object()
-            if hasattr(task, "gitlab") and (task.gitlab.hidden or not task.gitlab.active):
+            if hasattr(task, "gitlab") and (task.gitlab.hidden or (not task.gitlab.active and not is_detached(task.gitlab.connection))):
                 return Response({"detail": "Esta tarefa não está disponível para registar tempo."}, status=400)
             serializer = TaskTimeEntrySerializer(data=request.data)
             serializer.is_valid(raise_exception=True)
@@ -1126,34 +1147,25 @@ class TaskViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"])
     def schedule(self, request, pk=None):
         task = self.get_object()
-        serializer = self.get_serializer(task, data={"due_at": request.data.get("due_at")}, partial=True)
-        serializer.is_valid(raise_exception=True)
         try:
             minutes_before = max(0, min(int(request.data.get("minutes_before", 0)), 365 * 24 * 60))
         except (TypeError, ValueError):
             return Response({"detail": "minutes_before must be an integer"}, status=status.HTTP_400_BAD_REQUEST)
-        due_at = serializer.validated_data.get("due_at")
-        remind_at = due_at - timedelta(minutes=minutes_before) if due_at else None
-        with transaction.atomic():
-            task = serializer.save(due_is_ambiguous=False, status=Task.Status.TODO)
-            task.reminders.filter(
-                status__in=[Reminder.Status.SCHEDULED, Reminder.Status.SNOOZED]
-            ).update(status=Reminder.Status.CANCELLED)
-            if task.due_at:
-                Reminder.objects.create(
-                    task=task,
-                    remind_at=remind_at,
-                )
+        data = {"due_at": request.data.get("due_at"), "reminder_offset_minutes": minutes_before}
+        if "reminder_repeat_minutes" in request.data:
+            data["reminder_repeat_minutes"] = request.data["reminder_repeat_minutes"]
+        # The task serializer owns reminder replacement so each schedule creates exactly one record.
+        serializer = self.get_serializer(task, data=data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        task = serializer.save(due_is_ambiguous=False, status=Task.Status.TODO)
         return Response(self.get_serializer(task).data)
 
     @action(detail=True, methods=["post"])
     def confirm_due(self, request, pk=None):
         task = self.get_object()
-        serializer = self.get_serializer(task, data={"due_at": request.data.get("due_at")}, partial=True)
+        serializer = self.get_serializer(task, data={"due_at": request.data.get("due_at"), "reminder_offset_minutes": 0}, partial=True)
         serializer.is_valid(raise_exception=True)
         task = serializer.save(due_is_ambiguous=False, status=Task.Status.TODO)
-        if task.due_at:
-            Reminder.objects.get_or_create(task=task, remind_at=task.due_at)
         return Response(self.get_serializer(task).data)
 
 
@@ -1243,22 +1255,59 @@ class ReminderViewSet(viewsets.ModelViewSet):
     queryset = Reminder.objects.select_related("task").all()
     serializer_class = ReminderSerializer
 
+    def due_queryset(self, now):
+        """Coalesce overdue repeats and exclude silenced, completed or cancelled tasks."""
+        return self.get_queryset().filter(silenced_at__isnull=True).exclude(task__status__in=[Task.Status.DONE, Task.Status.CANCELLED]).filter(
+            Q(status__in=[Reminder.Status.SCHEDULED, Reminder.Status.SNOOZED]) | Q(status=Reminder.Status.NOTIFIED, repeat_interval_minutes__gt=0)
+        ).filter(
+            Q(next_notify_at__lte=now) | Q(next_notify_at__isnull=True, remind_at__lte=now, remind_at__gt=F("created_at"))
+        )
+
     @action(detail=False, methods=["get"])
     def due(self, request):
-        reminders = self.get_queryset().filter(
-            status__in=[Reminder.Status.SCHEDULED, Reminder.Status.SNOOZED],
-            remind_at__lte=timezone.now(),
-            # Keep past scheduling choices, but never alert if already expired when saved.
-            remind_at__gt=F("created_at"),
-        )
+        reminders = self.due_queryset(timezone.now())
         return Response(self.get_serializer(reminders, many=True).data)
 
     @action(detail=True, methods=["post"])
+    @transaction.atomic
     def notified(self, request, pk=None):
-        reminder = self.get_object()
+        """Claim a due delivery once and advance to the next future slot, skipping missed repeats."""
+        # Acquire SQLite's write lock before reading the schedule, also serializing mute/edit requests.
+        self.get_queryset().filter(pk=pk).update(status=F("status"))
+        self.get_object()
+        now = timezone.now()
+        reminder = self.due_queryset(now).filter(pk=pk).first()
+        if reminder is None:
+            return Response({"claimed": False})
+        scheduled_at = reminder.next_notify_at or reminder.remind_at
+        if "scheduled_at" in request.data and outlook_sync.aware_datetime(request.data["scheduled_at"]) != scheduled_at:
+            return Response({"claimed": False})
         reminder.status = Reminder.Status.NOTIFIED
-        reminder.notified_at = timezone.now()
-        reminder.save(update_fields=["status", "notified_at"])
+        reminder.notified_at = now
+        reminder.next_notify_at = None
+        if reminder.repeat_interval_minutes:
+            interval = timedelta(minutes=reminder.repeat_interval_minutes)
+            reminder.next_notify_at = scheduled_at + (int((now - scheduled_at) // interval) + 1) * interval
+        reminder.save(update_fields=["status", "notified_at", "next_notify_at"])
+        return Response({**self.get_serializer(reminder).data, "claimed": True, "scheduled_at": scheduled_at})
+
+    @action(detail=True, methods=["post"])
+    def release(self, request, pk=None):
+        """Retry a failed native delivery only while this exact claim is still current."""
+        reminder = self.get_object()
+        claimed_at = outlook_sync.aware_datetime(request.data.get("notified_at"))
+        scheduled_at = outlook_sync.aware_datetime(request.data.get("scheduled_at"))
+        released = self.get_queryset().filter(pk=reminder.pk, notified_at=claimed_at, status=Reminder.Status.NOTIFIED, silenced_at__isnull=True).exclude(task__status__in=[Task.Status.DONE, Task.Status.CANCELLED]).update(
+            status=Reminder.Status.SCHEDULED, next_notify_at=scheduled_at, notified_at=None,
+        )
+        return Response({"released": bool(released)})
+
+    @action(detail=True, methods=["post"])
+    def silence(self, request, pk=None):
+        """Persist an opt-out for this reminder without deleting its original configuration."""
+        reminder = self.get_object()
+        self.get_queryset().filter(pk=reminder.pk, silenced_at__isnull=True).update(silenced_at=timezone.now(), next_notify_at=None)
+        reminder.refresh_from_db()
         return Response(self.get_serializer(reminder).data)
 
     @action(detail=True, methods=["post"])
@@ -1266,8 +1315,9 @@ class ReminderViewSet(viewsets.ModelViewSet):
         reminder = self.get_object()
         minutes = max(1, min(int(request.data.get("minutes", 10)), 24 * 60))
         reminder.status = Reminder.Status.SNOOZED
-        reminder.remind_at = timezone.now() + timedelta(minutes=minutes)
-        reminder.save(update_fields=["status", "remind_at"])
+        reminder.next_notify_at = timezone.now() + timedelta(minutes=minutes)
+        reminder.silenced_at = None
+        reminder.save(update_fields=["status", "next_notify_at", "silenced_at"])
         return Response(self.get_serializer(reminder).data)
 
 
@@ -1276,7 +1326,8 @@ def outlook_settings(request):
     """Expose connection metadata; OAuth tokens are confined to Electron safeStorage."""
     outlook_sync.require_schema()
     config = outlook_sync.save_configuration(request.data) if request.method == "PATCH" else outlook_sync.configuration()
-    return Response(config)
+    series_ids = list(OutlookSeries.objects.filter(account_id=config.get("account_id", ""), events__ends_at__gt=timezone.now()).values_list("remote_id", flat=True).distinct())
+    return Response({**config, "series_ids": series_ids})
 
 
 @api_view(["POST"])
@@ -1292,10 +1343,10 @@ class OutlookEventViewSet(viewsets.ReadOnlyModelViewSet):
     def get_queryset(self):
         outlook_sync.require_schema()
         config = outlook_sync.configuration()
-        queryset = OutlookEvent.objects.filter(account_id=config.get("account_id", ""))
+        queryset = OutlookEvent.objects.select_related("series").filter(account_id=config.get("account_id", ""))
         if self.action == "list":
             start, end = outlook_sync.date_range(self.request.query_params)
-            queryset = queryset.filter(starts_at__lt=end, ends_at__gt=start)
+            queryset = queryset.filter(starts_at__lt=end, ends_at__gt=start, cancelled=False).filter(Q(series__isnull=True) | Q(series__unavailable=False)).filter(Q(details__response__isnull=True) | ~Q(details__response="declined"))
         return queryset
 
     @action(detail=True, methods=["post"])
@@ -1304,18 +1355,27 @@ class OutlookEventViewSet(viewsets.ReadOnlyModelViewSet):
         meeting = outlook_sync.prepare_meeting(event.pk)
         return Response(CaptureSessionSerializer(meeting).data)
 
+    @action(detail=True, methods=["post"])
+    def notifications(self, request, pk=None):
+        """Change application reminders only; never modify an Outlook event."""
+        event = self.get_object()
+        return Response(OutlookEventSerializer(outlook_sync.set_notifications(event.pk, request.data)).data)
+
     @action(detail=False, methods=["get"])
     def due(self, request):
         outlook_sync.require_schema()
         now = timezone.now()
         return Response([
-            {**OutlookEventSerializer(event).data, "stage": "before" if event.starts_at > now else "start"}
+            {**OutlookEventSerializer(event).data, **alert}
             for event in outlook_sync.due_events()
+            for alert in outlook_sync.due_alerts(event, now)
         ])
 
     @action(detail=True, methods=["post"])
+    @transaction.atomic
     def notified(self, request, pk=None):
         """Claim one alert atomically, rejecting stale schedules and duplicate deliveries."""
+        AppSetting.objects.filter(key="outlook_connection").update(updated_at=timezone.now())
         event = self.get_object()
         stage = request.data.get("stage")
         if stage not in ("before", "start"):
@@ -1323,12 +1383,10 @@ class OutlookEventViewSet(viewsets.ReadOnlyModelViewSet):
         starts_at = outlook_sync.aware_datetime(request.data.get("starts_at"))
         field = f"{stage}_notified_at"
         now = timezone.now()
+        minutes = request.data.get("minutes")
+        valid = type(minutes) is int and any(alert == {"stage": stage, "minutes": minutes} for alert in outlook_sync.due_alerts(event, now))
         candidates = outlook_sync.due_events().filter(pk=event.pk, starts_at=starts_at)
-        if stage == "before":
-            candidates = candidates.filter(starts_at__gt=now)
-        else:
-            candidates = candidates.filter(starts_at__lte=now)
-        claimed = candidates.filter(**{f"{field}__isnull": True}).update(**{field: now})
+        claimed = candidates.filter(**{f"{field}__isnull": True}).update(**{field: now}) if valid else 0
         return Response({"claimed": bool(claimed), "claimed_at": now.isoformat() if claimed else None})
 
     @action(detail=True, methods=["post"])
@@ -1351,14 +1409,24 @@ class AppSettingViewSet(viewsets.ModelViewSet):
     serializer_class = AppSettingSerializer
     lookup_field = "key"
 
+    def retrieve(self, request, *args, **kwargs):
+        """Read effective task settings together without mixing repository scopes."""
+        if kwargs.get("key") == "task_preferences":
+            from .services.task_defaults import preferences
+            from .services.gitlab_repositories import repositories
+            legacy = AppSetting.objects.filter(key="task_preferences").values_list("value", flat=True).first()
+            grouping = AppSetting.objects.filter(key="task_group_by_label").values_list("value", flat=True).first() is True
+            return Response({"key": "task_preferences", "value": preferences(), "legacy": legacy if isinstance(legacy, dict) else {}, "group_by_label": grouping,
+                             "repositories": {str(config.pk): preferences(config.pk) for config in repositories()}})
+        return super().retrieve(request, *args, **kwargs)
+
     @action(detail=False, methods=["post"])
     def upsert(self, request):
         key = str(request.data.get("key", "")).strip()
         if not key:
             return Response({"detail": "key is required"}, status=status.HTTP_400_BAD_REQUEST)
-        if key == "task_preferences":
-            from .services.task_defaults import validate_preferences
-            validate_preferences(request.data.get("value"))
+        from .services.task_defaults import validate_preference_setting
+        validate_preference_setting(key, request.data.get("value"))
         setting, _ = AppSetting.objects.update_or_create(key=key, defaults={"value": request.data.get("value")})
         return Response(self.get_serializer(setting).data)
 

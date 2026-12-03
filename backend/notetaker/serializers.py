@@ -13,6 +13,7 @@ from .models import (
     CaptureSession,
     Note,
     OutlookEvent,
+    OutlookSeries,
     Project,
     Tag,
     GitLabTask,
@@ -72,6 +73,17 @@ class SummarySerializer(serializers.ModelSerializer):
 
 
 class SpeakerSerializer(serializers.ModelSerializer):
+    def validate_label(self, value):
+        value = value.strip()
+        if not value:
+            raise serializers.ValidationError("Indica o nome do participante.")
+        return value
+
+    def validate(self, attrs):
+        if self.instance is None and Speaker.objects.filter(session=attrs.get("session"), label=attrs.get("label")).exists():
+            raise serializers.ValidationError("Já existe um participante com esse nome nesta reunião.")
+        return attrs
+
     class Meta:
         model = Speaker
         fields = "__all__"
@@ -110,6 +122,32 @@ class ProcessingStatusSerializer(serializers.Serializer):
 
 class CaptureSessionSerializer(serializers.ModelSerializer):
     processing = serializers.SerializerMethodField()
+    outlook = serializers.SerializerMethodField()
+
+    def get_outlook(self, instance):
+        event = getattr(instance, "outlook_event", None)
+        return OutlookEventSerializer(event).data if event else None
+
+    @transaction.atomic
+    def update(self, instance, validated_data):
+        """Share local project/labels across existing and future occurrences of a series."""
+        organization_changed = bool({"project", "tags"} & validated_data.keys())
+        if organization_changed:
+            AppSetting.objects.filter(key="outlook_connection").update(updated_at=timezone.now())
+        instance = super().update(instance, validated_data)
+        event = getattr(instance, "outlook_event", None)
+        if organization_changed and event and event.series_id:
+            series = OutlookSeries.objects.select_for_update().get(pk=event.series_id)
+            series.project_id = instance.project_id
+            series.organization_configured = True
+            series.save(update_fields=["project", "organization_configured"])
+            tag_ids = list(instance.tags.values_list("pk", flat=True))
+            series.tags.set(tag_ids)
+            meetings = CaptureSession.objects.filter(outlook_event__series=series)
+            meetings.update(project_id=series.project_id)
+            for meeting in meetings:
+                meeting.tags.set(tag_ids)
+        return instance
 
     def create(self, validated_data):
         """Lock new meetings to the user's preferred language, defaulting to Portuguese."""
@@ -272,6 +310,29 @@ class CaptureSessionDetailSerializer(CaptureSessionSerializer):
     summaries = SummarySerializer(many=True, read_only=True)
     speakers = serializers.SerializerMethodField()
     notes = serializers.SerializerMethodField()
+    series_notes = serializers.SerializerMethodField()
+    series_session_ids = serializers.SerializerMethodField()
+    related_tasks = serializers.SerializerMethodField()
+
+    def get_related_tasks(self, instance):
+        """Meeting context is independent of the global repository presentation filter."""
+        from .services.gitlab_repositories import available_tasks
+        meeting_ids = self.get_series_session_ids(instance) or [instance.pk]
+        tasks = available_tasks(Task.objects.filter(session_id__in=meeting_ids).select_related("session", "source_segment", "gitlab").prefetch_related("tags", "time_entries"))
+        return TaskSerializer(tasks, many=True).data
+
+    def get_series_session_ids(self, instance):
+        event = getattr(instance, "outlook_event", None)
+        if not event or not event.series_id:
+            return []
+        return list(event.series.events.filter(session__isnull=False).values_list("session_id", flat=True))
+
+    def get_series_notes(self, instance):
+        event = getattr(instance, "outlook_event", None)
+        if not event or not event.series_id:
+            return []
+        notes = Note.objects.filter(Q(series_id=event.series_id) | Q(session__outlook_event__series_id=event.series_id)).distinct()
+        return NoteSerializer(notes, many=True).data
 
     def get_notes(self, instance):
         return NoteSerializer(instance.notes.all(), many=True).data
@@ -282,9 +343,7 @@ class CaptureSessionDetailSerializer(CaptureSessionSerializer):
         return TimelineTranscriptSegmentSerializer(segments, many=True).data
 
     def get_speakers(self, instance):
-        speakers = instance.speakers.filter(
-            Q(transcriptsegment__isnull=False) | Q(label__in=["Eu", "Outros"])
-        ).distinct()
+        speakers = instance.speakers.all()
         return SpeakerSerializer(speakers, many=True).data
 
     class Meta(CaptureSessionSerializer.Meta):
@@ -294,13 +353,45 @@ class CaptureSessionDetailSerializer(CaptureSessionSerializer):
 class OutlookEventSerializer(serializers.ModelSerializer):
     """Expose local event identities without any Microsoft credential."""
 
+    recurring = serializers.SerializerMethodField()
+    notification_minutes = serializers.SerializerMethodField()
+    available = serializers.SerializerMethodField()
+
+    def get_recurring(self, instance):
+        return instance.series_id is not None
+
+    def get_notification_minutes(self, instance):
+        from .services.outlook_sync import notification_offsets
+        return notification_offsets(instance)
+
+    def get_available(self, instance):
+        from .services.outlook_sync import event_available
+        return event_available(instance)
+
     class Meta:
         model = OutlookEvent
-        fields = ("id", "title", "starts_at", "ends_at", "all_day", "cancelled", "session", "before_notified_at", "start_notified_at")
+        fields = ("id", "title", "starts_at", "ends_at", "all_day", "cancelled", "session", "series", "recurring", "details", "available", "notification_minutes", "before_notified_at", "start_notified_at")
         read_only_fields = fields
 
 
 class NoteSerializer(serializers.ModelSerializer):
+    series_title = serializers.CharField(source="series.title", read_only=True, default="")
+    source_meeting_id = serializers.SerializerMethodField()
+
+    def get_source_meeting_id(self, instance):
+        if instance.session_id:
+            return instance.session_id
+        if instance.series_id:
+            return instance.series.events.filter(session__isnull=False).values_list("session_id", flat=True).first()
+        return None
+
+    def validate(self, attrs):
+        session = attrs.get("session", getattr(self.instance, "session", None))
+        series = attrs.get("series", getattr(self.instance, "series", None))
+        if session is not None and series is not None:
+            raise serializers.ValidationError("Uma nota pertence a uma ocorrência ou à série, não às duas.")
+        return attrs
+
     class Meta:
         model = Note
         fields = "__all__"
@@ -364,6 +455,7 @@ class TaskSerializer(serializers.ModelSerializer):
         with transaction.atomic():
             repository_id = validated_data.pop("_repository_id", None)
             reminder_offset = validated_data.pop("reminder_offset_minutes", None)
+            reminder_repeat = validated_data.pop("reminder_repeat_minutes", 0)
             planning = validated_data.pop("_local_milestone", None)
             validated_data.pop("milestone_id", None)
             task = super().create(validated_data)
@@ -373,7 +465,7 @@ class TaskSerializer(serializers.ModelSerializer):
             if planning:
                 AppSetting.objects.create(key=f"task_milestone_{task.pk}", value=planning)
             if task.due_at and not task.due_is_ambiguous and task.status not in (Task.Status.DONE, Task.Status.CANCELLED):
-                Reminder.objects.create(task=task, remind_at=task.due_at - timedelta(minutes=reminder_offset if reminder_offset is not None else 15))
+                Reminder.schedule_for(task, minutes_before=reminder_offset if reminder_offset is not None else 15, repeat_minutes=reminder_repeat)
             return task
 
     gitlab_assignee_id = serializers.IntegerField(min_value=1, allow_null=True, required=False)
@@ -388,6 +480,7 @@ class TaskSerializer(serializers.ModelSerializer):
     time_tracking = serializers.SerializerMethodField()
     estimate_seconds = serializers.IntegerField(min_value=60, max_value=2147483647, required=False)
     reminder_offset_minutes = serializers.IntegerField(min_value=0, max_value=365 * 24 * 60, required=False, write_only=True)
+    reminder_repeat_minutes = serializers.IntegerField(min_value=0, max_value=10080, required=False, write_only=True)
     time_entry = TaskTimeEntrySerializer(required=False, write_only=True)
     source_meeting_id = serializers.IntegerField(source="source_segment.session_id", read_only=True)
     source_start_ms = serializers.IntegerField(source="source_segment.timeline_start_ms", read_only=True)
@@ -397,6 +490,10 @@ class TaskSerializer(serializers.ModelSerializer):
     reminder_status = serializers.SerializerMethodField()
     reminder_notified_at = serializers.SerializerMethodField()
     reminder_minutes_before = serializers.SerializerMethodField()
+    reminder_id = serializers.SerializerMethodField()
+    reminder_repeat_interval_minutes = serializers.SerializerMethodField()
+    reminder_silenced_at = serializers.SerializerMethodField()
+    reminder_next_at = serializers.SerializerMethodField()
 
     def validate_estimate_seconds(self, value):
         """Estimates use the same whole-minute precision as manual time records."""
@@ -435,6 +532,9 @@ class TaskSerializer(serializers.ModelSerializer):
             link = instance.gitlab
         except GitLabTask.DoesNotExist:
             return None
+        from .services.gitlab_repositories import is_detached
+        detached = is_detached(link.connection)
+        from .services.gitlab import writes_enabled
         planning = {**link.snapshot, **link.pending}
         milestone_id = planning.get("milestone_id")
         milestone = link.snapshot.get("milestone")
@@ -444,11 +544,12 @@ class TaskSerializer(serializers.ModelSerializer):
                 "repository_id": link.connection_id, "project_path": link.connection.project_path,
                 "assignees": planning.get("assignees", []),
                 "start_date": planning.get("start_date"), "milestone": milestone if milestone_id else None,
-                "active": link.active, "hidden": link.hidden, "pending": bool(link.pending) or any(
-                    entry.sync_state != TaskTimeEntry.SyncState.SENT for entry in instance.time_entries.all()),
+                "read_only": not writes_enabled(link.connection), "detached": detached, "active": link.active or detached, "hidden": link.hidden, "pending": not detached and (bool(link.pending) or any(
+                    entry.sync_state != TaskTimeEntry.SyncState.SENT for entry in instance.time_entries.all())),
                 "conflicts": link.conflicts, "error": link.error,
-                "available_tag_ids": list(GitLabLabel.objects.filter(connection=link.connection, project_id=link.project_id,
-                                                                       available=True).values_list("tag_id", flat=True))}
+                "available_tag_ids": list(Tag.objects.values_list("pk", flat=True)) if detached else list(
+                    GitLabLabel.objects.filter(connection=link.connection, project_id=link.project_id,
+                                              available=True).values_list("tag_id", flat=True))}
 
     def get_milestone(self, instance):
         """Expose local planning and linked milestone selections with one UI contract."""
@@ -464,7 +565,7 @@ class TaskSerializer(serializers.ModelSerializer):
         return {"id": planning["id"], "title": planning["title"]} if planning else None
 
     def validate(self, attrs):
-        from .services.gitlab_repositories import destination
+        from .services.gitlab_repositories import destination, is_detached
         if "repository_id" in attrs:
             identifier = attrs.pop("repository_id")
             if identifier is None and self.instance and hasattr(self.instance, "gitlab"):
@@ -499,10 +600,15 @@ class TaskSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("Cria a tarefa antes de registar tempo.")
         if self.instance is None and "reminder_offset_minutes" in attrs and not attrs.get("due_at"):
             raise serializers.ValidationError({"due_at": "Define uma data limite para o lembrete."})
+        if attrs.get("reminder_repeat_minutes", 0) and not attrs.get("due_at", getattr(self.instance, "due_at", None)):
+            raise serializers.ValidationError({"due_at": "Define uma data limite para o lembrete recorrente."})
         if self.instance is None or not hasattr(self.instance, "gitlab"):
             self._validate_local_owner(attrs)
             return attrs
         link = self.instance.gitlab
+        if is_detached(link.connection):
+            self._validate_local_owner(attrs)
+            return attrs
         if not link.active or link.hidden:
             raise serializers.ValidationError("Esta tarefa está indisponível ou oculta.")
         self._validate_gitlab_owner(attrs, link)
@@ -584,13 +690,14 @@ class TaskSerializer(serializers.ModelSerializer):
     def update(self, instance, validated_data):
         from .services.gitlab import workflow
         from .services.gitlab_sync import queue_task, sync_lock
+        from .services.gitlab_repositories import is_detached
         # Explicit description saves upload images before the edit transaction so uncertain
         # upload receipts survive validation/network failures and prevent blind retries.
-        if hasattr(instance, "gitlab") and "/task-images/" in validated_data.get("description", ""):
+        if hasattr(instance, "gitlab") and not is_detached(instance.gitlab.connection) and "/task-images/" in validated_data.get("description", ""):
             from .services import gitlab
             from .services.task_images import publish_description_images
             link = instance.gitlab
-            if not link.connection.enabled or not gitlab.writes_enabled() or not gitlab.has_token():
+            if not link.connection.enabled or not gitlab.writes_enabled(link.connection) or not gitlab.has_token():
                 raise serializers.ValidationError("Ativa a sincronização e a escrita GitLab para enviar as imagens da descrição.")
             client = gitlab.GitLabClient(link.connection, allow_writes=True)
             try:
@@ -611,6 +718,9 @@ class TaskSerializer(serializers.ModelSerializer):
                     else:
                         AppSetting.objects.update_or_create(key=f"task_gitlab_repository_{instance.pk}", defaults={"value": repository_id})
             reminder_offset = validated_data.pop("reminder_offset_minutes", None)
+            reminder_repeat = validated_data.pop("reminder_repeat_minutes", None)
+            previous_reminder = self._latest_reminder(instance)
+            previous_offset = self.get_reminder_minutes_before(instance)
             time_entry = validated_data.pop("time_entry", None)
             if "_local_milestone" in validated_data:
                 planning = validated_data.pop("_local_milestone")
@@ -636,13 +746,15 @@ class TaskSerializer(serializers.ModelSerializer):
                 if instance.status == "done":
                     # Remove only task memberships; keep the reusable label catalogue.
                     instance.tags.remove(*instance.tags.filter(name__in=workflow(instance.gitlab.connection if hasattr(instance, "gitlab") else None).get("primary_labels", [])))
+                if instance.status in {Task.Status.DONE, Task.Status.CANCELLED}:
                     instance.reminders.update(status=Reminder.Status.CANCELLED)
-            if reminder_offset is not None:
+            if reminder_offset is not None or reminder_repeat is not None or "due_at" in validated_data:
                 instance.due_is_ambiguous = False
                 instance.save(update_fields=["due_is_ambiguous"])
-                instance.reminders.filter(status__in=[Reminder.Status.SCHEDULED, Reminder.Status.SNOOZED]).update(status=Reminder.Status.CANCELLED)
+                instance.reminders.exclude(status=Reminder.Status.CANCELLED).update(status=Reminder.Status.CANCELLED)
                 if instance.due_at and instance.status not in {Task.Status.DONE, Task.Status.CANCELLED}:
-                    Reminder.objects.create(task=instance, remind_at=instance.due_at - timedelta(minutes=reminder_offset))
+                    Reminder.schedule_for(instance, minutes_before=reminder_offset if reminder_offset is not None else previous_offset if previous_offset is not None else 15,
+                                          repeat_minutes=reminder_repeat if reminder_repeat is not None else previous_reminder.repeat_interval_minutes if previous_reminder else 0)
             if time_entry is not None:
                 TaskTimeEntry.objects.create(task=instance, **time_entry)
             queue_task(instance)
@@ -670,6 +782,24 @@ class TaskSerializer(serializers.ModelSerializer):
             return None
         return max(0, round((instance.due_at - reminder.remind_at).total_seconds() / 60))
 
+    def get_reminder_id(self, instance):
+        reminder = self._latest_reminder(instance)
+        return reminder.pk if reminder else None
+
+    def get_reminder_repeat_interval_minutes(self, instance):
+        reminder = self._latest_reminder(instance)
+        return reminder.repeat_interval_minutes if reminder else 0
+
+    def get_reminder_silenced_at(self, instance):
+        reminder = self._latest_reminder(instance)
+        return reminder.silenced_at if reminder else None
+
+    def get_reminder_next_at(self, instance):
+        reminder = self._latest_reminder(instance)
+        if not reminder or reminder.silenced_at:
+            return None
+        return reminder.next_notify_at or (reminder.remind_at if reminder.status != Reminder.Status.NOTIFIED else None)
+
     class Meta:
         model = Task
         fields = "__all__"
@@ -684,6 +814,8 @@ class ProcessingJobSerializer(serializers.ModelSerializer):
 
 class ReminderSerializer(serializers.ModelSerializer):
     task_title = serializers.CharField(source="task.title", read_only=True)
+    task_status = serializers.CharField(source="task.status", read_only=True)
+    repeat_interval_minutes = serializers.IntegerField(min_value=0, max_value=10080, required=False)
 
     class Meta:
         model = Reminder
@@ -694,9 +826,8 @@ class AppSettingSerializer(serializers.ModelSerializer):
     def validate(self, attrs):
         """Validate task view preferences on direct setting writes as well as upserts."""
         key = attrs.get("key", self.instance.key if self.instance else None)
-        if key == "task_preferences":
-            from .services.task_defaults import validate_preferences
-            validate_preferences(attrs.get("value", self.instance.value if self.instance else None))
+        from .services.task_defaults import validate_preference_setting
+        validate_preference_setting(key or "", attrs.get("value", self.instance.value if self.instance else None))
         return attrs
 
     class Meta:

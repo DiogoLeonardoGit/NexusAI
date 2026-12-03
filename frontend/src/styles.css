@@ -215,7 +215,7 @@ p { margin: 0; color: #94a0b1; line-height: 1.5; }
 .task-edit-fields .task-edit-schedule-row :is(.schedule-editor, .task-time-fields) { display: contents; }
 .task-edit-schedule-row .schedule-editor > label { flex: 1 1 150px; min-width: 0; max-width: 100%; }
 .task-edit-schedule-row .schedule-editor > label:first-child { flex-basis: 220px; }
-.task-edit-schedule-row .schedule-editor :is(input, .custom-select) { width: 100%; min-width: 0; }
+.task-edit-schedule-row .schedule-editor :is(input:not([type="checkbox"]), .custom-select) { width: 100%; min-width: 0; }
 .task-edit-schedule-row .task-time-editor { flex: 1 1 220px; max-width: 100%; }
 .task-edit-fields .schedule-editor { align-items: flex-end; margin-top: 0; }
 .task-edit-fields .schedule-editor label { display: grid; gap: 5px; color: #94a0b1; font-size: 12px; }
@@ -229,12 +229,12 @@ p { margin: 0; color: #94a0b1; line-height: 1.5; }
 .task-time-editor label { display: grid; flex: 1 1 180px; min-width: 0; gap: 5px; color: #94a0b1; font-size: 12px; }
 .task-time-editor > button { min-height: 40px; }
 .task .task-time-editor input { width: 100%; min-height: var(--field-height); padding: var(--field-padding); border: 1px solid #303949; border-radius: 9px; color: #dce4ee; background: #131922; font-size: var(--field-font-size); }
-.task-edit-fields .schedule-editor input { min-height: var(--field-height); padding: var(--field-padding); border-radius: 9px; color: #dce4ee; background: #131922; font-size: var(--field-font-size); }
+.task-edit-fields .schedule-editor input:not([type="checkbox"]) { min-height: var(--field-height); padding: var(--field-padding); border-radius: 9px; color: #dce4ee; background: #131922; font-size: var(--field-font-size); }
 .task-meta.editing .schedule-editor { flex-basis: auto; margin-top: 0; }
 .task-meta input, .task-meta select { padding: var(--field-padding); }
 .task-meta select { border: 1px solid #303949; border-radius: 7px; background: #0f141c; }
 .schedule-editor { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
-.schedule-editor input, .schedule-editor select { padding: var(--field-padding); border: 1px solid #303949; border-radius: 7px; color: #e8edf4; background: #0f141c; }
+.schedule-editor input:not([type="checkbox"]), .schedule-editor select { padding: var(--field-padding); border: 1px solid #303949; border-radius: 7px; color: #e8edf4; background: #0f141c; }
 .schedule-editor button { padding: 8px 11px; border: 0; border-radius: 7px; background: var(--nexus-cyan); font-weight: 700; }
 .schedule-editor button.secondary { color: #cbd4df; border: 1px solid #394354; background: transparent; }
 .empty { padding: 60px; text-align: center; color: #758194; border: 1px dashed #303949; border-radius: 13px; }
@@ -253,8 +253,8 @@ button.search-result:hover { border-color: var(--nexus-blue); }
 .quick-task { display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; margin: 20px 0 28px; padding: 24px; border: 1px solid #303949; border-radius: 12px; background: #10161e; }
 .quick-task label { display: grid; gap: 8px; min-width: 0; color: #94a0b1; font-size: 12px; }
 .quick-task > .markdown-editor { grid-column: 1 / -1; }
-.quick-task input, .quick-task textarea, .quick-task select { padding: var(--field-padding); border: 1px solid #303949; border-radius: 10px; color: #e8edf4; background: #131922; }
-.quick-task input, .quick-task select { height: var(--field-height); width: 100%; }
+.quick-task input:not([type="checkbox"]), .quick-task textarea, .quick-task select { padding: var(--field-padding); border: 1px solid #303949; border-radius: 10px; color: #e8edf4; background: #131922; }
+.quick-task input:not([type="checkbox"]), .quick-task select { height: var(--field-height); width: 100%; }
 .quick-task textarea { min-height: var(--field-height); line-height: var(--field-line-height); overflow-y: hidden; resize: none; }
 .new-task-fields { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 20px 16px; align-items: start; }
 .new-task-fields .new-task-labels { grid-column: span 2; }
@@ -385,9 +385,9 @@ button:has(.spinner:not(.button-pending)) > .button-pending { display: none; }
 .organization-fields fieldset { border: 1px solid #303949; border-radius: 8px; display: flex; flex-wrap: wrap; gap: 12px; }
 .organization-label-field { display: grid; gap: 5px; flex: 1 1 280px; min-width: 0; }
 .organization-label-field .multi-select { display: grid; width: 100%; min-width: 0; }
-/* Selected labels wrap and scroll inside the shared field height. */
+/* Center selected labels; overflowing rows stay scrollable from the top. */
 .custom-select.multi-select .select-trigger { padding-block: 5px; }
-.multi-select .select-trigger > .selected-labels { display: flex; align-items: center; align-content: flex-start; flex: 1; min-width: 0; min-height: 0; height: 100%; gap: 5px; flex-wrap: wrap; overflow-x: hidden; overflow-y: auto; white-space: normal; scrollbar-width: thin; }
+.multi-select .select-trigger > .selected-labels { display: flex; align-items: center; align-content: safe center; flex: 1; min-width: 0; min-height: 0; height: 100%; gap: 5px; flex-wrap: wrap; overflow-x: hidden; overflow-y: auto; white-space: normal; scrollbar-width: thin; }
 .multi-select .label-chip { flex-shrink: 0; font-size: 12px; line-height: 18px; }
 .multi-select-menu { display: flex; flex-direction: column; gap: 8px; overflow: hidden; }
 .multi-select-menu > input { width: 100%; flex-shrink: 0; padding: var(--field-padding); border: 1px solid #303949; border-radius: 7px; color: #dce4ee; background: #131922; }
@@ -569,11 +569,47 @@ button:has(.spinner:not(.button-pending)) > .button-pending { display: none; }
   .task-selection::after { display: none; }
 }
 .task-action-result { margin-bottom: 14px; color: #a5e8f4; font-size: 13px; }
+.reminder-repeat { display: grid; align-content: start; gap: 10px; min-width: 0; }
+.reminder-repeat > label { display: grid; gap: 8px; color: #94a0b1; font-size: 13px; }
+.reminder-repeat > .reminder-repeat-toggle { display: flex; align-items: center; gap: 8px; min-height: 24px; }
+.reminder-repeat .task-selection { min-height: 20px; margin: 0; }
+.reminder-repeat .custom-select { width: 100%; min-width: 0; }
+.task-edit-schedule-row .reminder-repeat { flex: 1 1 180px; min-width: 0; max-width: 100%; }
+.task-edit-fields .schedule-editor .reminder-repeat-toggle { display: flex; align-items: center; gap: 8px; }
+.task-recurring-reminder { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin: 12px 0; }
+.task-detail-drawer .task-comment { margin-top: 20px; padding-top: 16px; border-top: 1px solid #303949; }
 .task-section-heading[draggable="true"] { cursor: grab; }
 .task-section-heading[draggable="true"]:active { cursor: grabbing; }
 .organization-toolbar { position: relative; }
 .organization-toolbar.with-task-action .filter-panel > summary { min-height: 40px; }
 .organization-toolbar > .add-task-button { position: absolute; top: 0; right: 0; }
+.task-access-toolbar { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 16px; margin-bottom: 20px; }
+.task-access-toolbar > .gitlab-repository-picker { flex: 0 1 300px; }
+.task-access-toolbar > .filter-panel { flex: 1 1 320px; min-width: 0; margin: 22px 0 0; padding: 0; border: 0; }
+.task-access-toolbar > .add-task-button { position: static; margin-top: 22px; margin-left: auto; }
+.task-origin-configuration { display: grid; gap: 18px; margin-top: 18px; padding: 18px; border: 1px solid #303949; border-radius: 12px; background: #10161f; }
+.task-origin-configuration > label { display: grid; gap: 8px; color: #94a0b1; font-size: 13px; }
+.task-visible-filters { margin: 18px 0 24px; }
+.task-visible-filters .search-filters { align-items: end; }
+.meeting-outlook-details { margin: 16px 0 24px; }
+.outlook-event-info { display: grid; gap: 10px; margin: 10px 0; }
+.outlook-event-info p { margin: 0; line-height: 1.6; overflow-wrap: anywhere; }
+.outlook-event-badges { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.recurrence-badge, .response-badge { display: inline-flex; align-items: center; padding: 5px 10px; border: 1px solid #3b485b; border-radius: 999px; font-size: 12px; line-height: 1.4; color: #c4cfdf; }
+.recurrence-badge.recurring { color: #89e0f1; background: #103541; border-color: #207184; }
+.meeting-join-link { width: fit-content; padding: 6px 0; color: var(--nexus-cyan); overflow-wrap: anywhere; }
+.outlook-invitees { margin-top: 8px; }
+.outlook-invitees .participant-row { flex-wrap: wrap; padding: 12px 0; border-bottom: 1px solid #303949; }
+.outlook-invitees .participant-row > div { display: grid; gap: 4px; overflow-wrap: anywhere; }
+.meeting-notification-settings { display: grid; gap: 12px; margin-top: 22px; padding-top: 18px; border-top: 1px solid #303949; }
+.meeting-notification-settings h3, .meeting-notification-settings p { margin: 0; }
+.meeting-notification-settings > button { width: fit-content; }
+.meeting-notification-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 14px; }
+.meeting-notification-fields > label { display: grid; gap: 8px; color: #94a0b1; font-size: 13px; }
+.participant-create { display: flex; align-items: end; flex-wrap: wrap; gap: 12px; margin-bottom: 12px; }
+.participant-create > label { display: grid; gap: 8px; flex: 1 1 220px; color: #94a0b1; font-size: 13px; }
+.participants .participant-row { flex-wrap: wrap; }
+.participants .participant-actions { flex-wrap: wrap; }
 .add-task-button { display: grid; place-items: center; flex-shrink: 0; width: 40px; height: 40px; padding: 0; border: 1px solid var(--nexus-cyan); border-radius: 10px; color: var(--nexus-night); background: var(--nexus-cyan); font-size: 25px; font-weight: 500; line-height: 1; transition: background-color .15s, border-color .15s; }
 .add-task-button:hover { background: #a5e8f4; border-color: #a5e8f4; }
 .add-task-button[aria-expanded="true"] { color: var(--nexus-cyan); border-color: var(--nexus-blue); background: #162c50; }
@@ -651,9 +687,12 @@ button:has(.spinner:not(.button-pending)) > .button-pending { display: none; }
 .task-edit-organization-row .task-repository-field { flex: 1 1 220px; min-width: 0; }
 @media (max-width: 1000px) { .gitlab-repositories { grid-template-columns: minmax(0, 1fr); } }
 .gitlab-settings-heading { display: flex; align-items: center; justify-content: space-between; gap: 20px; }
-.gitlab-settings-brand { display: flex; align-items: center; gap: 13px; min-width: 0; }
-.gitlab-brand-icon { display: grid; place-items: center; flex: 0 0 46px; height: 46px; border: 1px solid #fca32626; border-radius: 13px; background: #fc6d260d; }
-.gitlab-brand-icon .gitlab-icon { width: 28px; height: 28px; }
+.gitlab-settings-brand, .outlook-settings-brand { display: flex; align-items: center; gap: 13px; min-width: 0; }
+.gitlab-brand-icon, .outlook-brand-icon { display: grid; place-items: center; flex: 0 0 46px; height: 46px; border: 1px solid #fca32626; border-radius: 13px; background: #fc6d260d; }
+.gitlab-brand-icon .gitlab-icon, .outlook-brand-icon .outlook-icon { width: 28px; height: 28px; }
+.outlook-brand-icon { border-color: #28a8ea26; background: #0078d40d; }
+.outlook-settings .outlook-settings-brand { margin-bottom: 12px; }
+.outlook-settings .outlook-settings-brand h3 { margin: 0; }
 .gitlab-settings h2 { margin: 0 0 5px; font-size: 21px; font-weight: 700; letter-spacing: -.02em; text-align: left; }
 .gitlab-settings .gitlab-settings-brand p { margin: 0; font-size: 13px; }
 .gitlab-settings-badges { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
@@ -717,6 +756,23 @@ button:has(.spinner:not(.button-pending)) > .button-pending { display: none; }
 .gitlab-settings :is(input, button):focus-visible, .outlook-settings :is(input, button, summary):focus-visible { outline: 2px solid var(--nexus-cyan); outline-offset: 3px; }
 .gitlab-settings button:not(:disabled):hover, .outlook-settings button:not(:disabled):hover { filter: brightness(1.12); }
 .gitlab-settings-footer { display: flex; align-items: center; justify-content: space-between; gap: 24px; margin-top: 24px; padding-top: 20px; border-top: 1px solid #2b3543; }
+.gitlab-global-settings { margin: 24px 0; padding: 20px; border: 1px solid #2b3543; border-radius: 10px; }
+.gitlab-global-settings > h3, .gitlab-repositories > h3, .gitlab-repository-heading h3 { margin: 0 0 12px; font-size: 15px; }
+.gitlab-global-settings > p, .gitlab-repositories > p { margin: 0 0 18px; color: #8f9bac; font-size: 12px; line-height: 1.6; }
+.gitlab-repository-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin-top: 24px; }
+.gitlab-repository-selector { display: flex; align-items: flex-end; gap: 12px; width: 100%; }
+.gitlab-repositories > :is(h3, p, .gitlab-repository-selector) { grid-column: 1 / -1; }
+.gitlab-repository-selector > label { flex: 1; min-width: 0; }
+.gitlab-settings .gitlab-repository-plus { flex: 0 0 44px; width: 44px; height: 44px; padding: 0; font-size: 24px; }
+.gitlab-repositories .gitlab-repository-add { grid-column: 1 / -1; }
+.repository-scope-notice { color: #a8b3c2; font-size: 12px; line-height: 1.6; }
+.task-view-settings .task-label-grouping { display: flex; align-items: flex-start; gap: 10px; }
+.task-label-grouping > input { flex: 0 0 auto; width: auto; margin: 3px 0 0; accent-color: var(--nexus-cyan); }
+.task-label-grouping > span { display: grid; gap: 5px; }
+.task-label-grouping small, .local-tag-management > p { color: #94a0b1; font-size: 12px; line-height: 1.5; }
+.local-tag-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; margin: 16px 0; }
+.local-tag-form > label:first-child { flex: 1 1 220px; }
+.local-tag-form input[type="color"] { width: 52px; height: var(--field-height); padding: 5px; }
 .gitlab-sync-explanation { max-width: 560px; }
 .gitlab-sync-explanation > strong { color: #c3cddb; font-size: 12px; font-weight: 600; }
 .gitlab-settings .gitlab-sync-explanation p { margin: 7px 0; color: #8f9bac; font-size: 12px; line-height: 1.6; }
@@ -727,6 +783,12 @@ button:has(.spinner:not(.button-pending)) > .button-pending { display: none; }
 .gitlab-write-toggle small { display: block; margin-top: 5px; color: #8f9bac; }
 .tag-management-item { display: flex; align-items: center; gap: 8px; }
 .notes-workspace { display: grid; gap: 18px; }
+.meeting-notes { margin-bottom: 16px; }
+.meeting-notes .notes-toolbar h3 { margin: 0; }
+.meeting-notes > .notes-filters { grid-template-columns: minmax(0, 1fr); }
+.scheduled-meeting-notice { display: flex; align-items: center; flex-wrap: wrap; gap: 16px 24px; padding: 24px; margin: 16px 0 24px; }
+.scheduled-meeting-notice > p { flex: 1 1 340px; margin: 0; line-height: 1.65; }
+.scheduled-meeting-notice > button { flex-shrink: 0; }
 .notes-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; border-bottom: 1px solid #303949; padding-bottom: 10px; }
 .notes-toolbar .section-tabs { margin: 0; padding: 0; border: 0; flex-wrap: wrap; }
 .notes-toolbar > .primary-action { margin-left: auto; }
@@ -736,6 +798,11 @@ button:has(.spinner:not(.button-pending)) > .button-pending { display: none; }
 .note-editor { display: grid; gap: 16px; }
 .note-editor textarea { resize: vertical; }
 .note-body { white-space: pre-wrap; overflow-wrap: anywhere; }
+.note-markdown { white-space: normal; line-height: 1.65; }
+.note-markdown > :first-child { margin-top: 0; }
+.note-markdown > :last-child { margin-bottom: 0; }
+.note-content-field { display: grid; gap: 8px; color: #aab6c6; font-size: 13px; }
+.note-inline-editor .note-content-editor { margin: 16px 0; }
 /* Inline note fields preserve the card's reading layout, like task editing. */
 .note-inline-editor .note-title-input, .note-inline-editor .note-body-input { border: 0; border-radius: 0; background: transparent; color: #e8edf4; font: inherit; }
 .note-inline-editor .note-title-input { flex: 1 1 200px; min-width: 0; padding: 0; font-size: 1.17em; font-weight: 700; }

@@ -4,6 +4,22 @@ const path = require("path");
 const http = require("http");
 const { randomBytes, createHash } = require("crypto");
 
+/** Identify non-JSON responses without exposing HTML, credentials or calendar contents. */
+async function readOutlookJson(response, source) {
+  const contentType = (response.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+  const context = `${source} (HTTP ${response.status})`;
+  if (contentType !== "application/json" && !/^application\/[\w.+-]+\+json$/.test(contentType)) {
+    console.error("[outlook response]", { source, status: response.status, contentType: contentType || "missing" });
+    throw new Error(`${context}: foi recebida uma resposta ${contentType === "text/html" ? "HTML" : "sem formato JSON"}. Tenta novamente; se persistir, indica esta origem e o código HTTP.`);
+  }
+  try { return await response.json(); }
+  catch (failure) {
+    if (["AbortError", "TimeoutError"].includes(failure.name)) throw failure;
+    console.error("[outlook response]", { source, status: response.status, contentType, invalidJson: true });
+    throw new Error(`${context}: a resposta JSON está incompleta ou inválida. Tenta novamente.`);
+  }
+}
+
 function setupOutlook({ app, ipcMain, safeStorage, shell, Notification, getWindow, localApi }) {
   const credentialPath = path.join(app.getPath("userData"), "outlook.enc");
   let credential = { client_id: "", tenant: "common" };
@@ -55,11 +71,12 @@ function setupOutlook({ app, ipcMain, safeStorage, shell, Notification, getWindo
     const config = validateConfiguration(credential);
     const response = await fetch(`https://login.microsoftonline.com/${config.tenant}/oauth2/v2.0/token`, {
       method: "POST", redirect: "error", signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30000)]) : AbortSignal.timeout(30000),
+      headers: { Accept: "application/json" },
       body: new URLSearchParams({ client_id: config.client_id, ...parameters }),
     });
-    const result = await response.json();
-    if (!response.ok || typeof result.access_token !== "string") {
-      throw new Error(result.error === "invalid_grant" ? "A autorização Outlook expirou. Volta a ligar a conta." : "A Microsoft não autorizou a ligação. Verifica a configuração e as permissões da aplicação.");
+    const result = await readOutlookJson(response, "Autenticação Microsoft");
+    if (!response.ok || typeof result?.access_token !== "string") {
+      throw new Error(`Autenticação Microsoft (HTTP ${response.status}): ${result?.error === "invalid_grant" ? "a autorização Outlook expirou. Volta a ligar a conta." : "não foi possível autorizar a ligação. Verifica a configuração e as permissões da aplicação."}`);
     }
     return result;
   }
@@ -81,10 +98,14 @@ function setupOutlook({ app, ipcMain, safeStorage, shell, Notification, getWindo
     }
     const response = await fetch(parsed, {
       method: "GET", redirect: "error", signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30000)]) : AbortSignal.timeout(30000),
-      headers: { Authorization: `Bearer ${token}`, Prefer: 'outlook.timezone="UTC", IdType="ImmutableId"' },
+      headers: { Accept: "application/json", Authorization: `Bearer ${token}`, Prefer: 'outlook.timezone="UTC", IdType="ImmutableId"' },
     });
-    if (!response.ok) throw new Error(response.status === 401 ? "Volta a ligar a conta Outlook para renovar a autorização." : "Não foi possível consultar o Outlook. Verifica a ligação e as permissões do calendário.");
-    return response.json();
+    if (!response.ok) {
+      const failure = new Error(`Microsoft Graph (HTTP ${response.status}): ${response.status === 401 ? "volta a ligar a conta Outlook para renovar a autorização." : "não foi possível consultar o Outlook. Verifica a ligação e as permissões do calendário."}`);
+      failure.status = response.status;
+      throw failure;
+    }
+    return readOutlookJson(response, "Microsoft Graph");
   }
 
   async function readState() {
@@ -170,7 +191,7 @@ function setupOutlook({ app, ipcMain, safeStorage, shell, Notification, getWindo
   }
 
   async function synchronize(value) {
-    await readState();
+    const backend = await readState();
     if (!enabled) return { disabled: true };
     const controller = new AbortController();
     syncController = controller;
@@ -180,7 +201,7 @@ function setupOutlook({ app, ipcMain, safeStorage, shell, Notification, getWindo
       controller.signal.throwIfAborted();
       const events = [];
       let url = new URL("https://graph.microsoft.com/v1.0/me/calendarView");
-      url.search = new URLSearchParams({ startDateTime: dates.start, endDateTime: dates.end, "$top": "500", "$select": "id,subject,start,end,isAllDay,isCancelled" }).toString();
+      url.search = new URLSearchParams({ startDateTime: dates.start, endDateTime: dates.end, "$top": "500", "$select": "id,subject,start,end,isAllDay,isCancelled,type,seriesMasterId,responseStatus,organizer,attendees,location,locations,onlineMeeting,onlineMeetingUrl" }).toString();
       const pages = new Set();
       while (url) {
         if (pages.has(String(url)) || pages.size >= 1000) throw new Error("A resposta do calendário excedeu o limite de páginas.");
@@ -195,14 +216,36 @@ function setupOutlook({ app, ipcMain, safeStorage, shell, Notification, getWindo
             if (!Number.isFinite(+parsed)) throw new Error("O Outlook devolveu uma data inválida.");
             return parsed.toISOString();
           };
-          events.push({ remote_id: item.id, title: (item.subject || "Reunião sem título").slice(0, 240), starts_at: utc(item.start), ends_at: utc(item.end), all_day: item.isAllDay === true, cancelled: item.isCancelled === true });
+          const person = (entry) => ({ name: (entry?.emailAddress?.name || "").slice(0, 320), email: (entry?.emailAddress?.address || "").slice(0, 320), type: entry?.type || "", response: entry?.status?.response || "" });
+          const locations = [...new Set([item.location?.displayName, ...(item.locations || []).map((location) => location.displayName)].filter(Boolean))].join(" · ").slice(0, 1000);
+          let joinUrl = item.onlineMeeting?.joinUrl || item.onlineMeetingUrl || "";
+          // Basic calendar access cannot read invitation bodies. Use only explicit meeting/location links.
+          if (!joinUrl) joinUrl = [item.location, ...(item.locations || [])].map((location) => location?.locationUri).find((link) => /^https:\/\/[^/]*(?:teams\.microsoft\.com|teams\.live\.com|webex\.com)\//i.test(link || "")) || "";
+          try { const link = new URL(joinUrl); if (link.protocol !== "https:" || link.username || link.password || joinUrl.length > 2048) joinUrl = ""; }
+          catch { joinUrl = ""; }
+          events.push({ remote_id: item.id, title: (item.subject || "Reunião sem título").slice(0, 240), starts_at: utc(item.start), ends_at: utc(item.end), all_day: item.isAllDay === true, cancelled: item.isCancelled === true,
+            series_id: item.seriesMasterId || (item.type === "seriesMaster" ? item.id : null),
+            details: { response: item.responseStatus?.response || "none", organizer: person(item.organizer), attendees: (item.attendees || []).map(person), location: locations, join_url: joinUrl } });
         }
         if (events.length > 20000) throw new Error("O calendário excedeu o limite de eventos por sincronização.");
         url = result["@odata.nextLink"] || null;
       }
-      // Only publish after every page succeeded; an interrupted fetch cannot cancel cached events.
+      // Check each series master, including cached series absent from this range after a decline/deletion.
+      const series = [];
+      const masterIds = new Set([...(backend.series_ids || []), ...events.map((event) => event.series_id).filter(Boolean)]);
+      if (masterIds.size > 20000) throw new Error("O calendário excedeu o limite de séries por sincronização.");
+      for (const id of masterIds) {
+        try {
+          const master = await graph(`https://graph.microsoft.com/v1.0/me/events/${encodeURIComponent(id)}?$select=id,subject,isCancelled,responseStatus`, token, controller.signal);
+          series.push({ remote_id: id, title: (master.subject || "Reunião sem título").slice(0, 240), unavailable: master.isCancelled === true || master.responseStatus?.response === "declined" });
+        } catch (failure) {
+          if (![404, 410].includes(failure.status)) throw failure;
+          series.push({ remote_id: id, title: "", unavailable: true });
+        }
+      }
+      // Only publish after every page and series check succeeded; partial failures never cancel cached data.
       controller.signal.throwIfAborted();
-      return await localApi("/outlook/sync/", "POST", { ...dates, account_id: credential.account_id, events });
+      return await localApi("/outlook/sync/", "POST", { ...dates, account_id: credential.account_id, events, series });
     } catch (failure) {
       if (controller.signal.aborted) throw controller.signal.reason;
       throw failure;
@@ -216,6 +259,14 @@ function setupOutlook({ app, ipcMain, safeStorage, shell, Notification, getWindo
     });
   }
   handle("status", status);
+  handle("open", async (id) => {
+    // Resolve the link from the authenticated cache rather than accepting a renderer-supplied URL.
+    if (!Number.isSafeInteger(id) || id < 1) throw new Error("Reunião Outlook inválida.");
+    const event = await localApi(`/outlook/events/${id}/`);
+    const link = new URL(event.details?.join_url || "");
+    if (link.protocol !== "https:" || link.username || link.password) throw new Error("Ligação de reunião inválida.");
+    await shell.openExternal(link.href);
+  });
   // Pausing is available during a sync: abort transport, preserve credentials and persist opt-out.
   handle("enabled", async (value) => {
     if (typeof value !== "boolean") throw new Error("Estado Outlook inválido.");
@@ -284,7 +335,7 @@ function setupOutlook({ app, ipcMain, safeStorage, shell, Notification, getWindo
       const due = await localApi("/outlook/events/due/");
       for (const event of due) {
         if (!enabled || version !== stateVersion) break;
-        const claim = await localApi(`/outlook/events/${event.id}/notified/`, "POST", { stage: event.stage, starts_at: event.starts_at });
+        const claim = await localApi(`/outlook/events/${event.id}/notified/`, "POST", { stage: event.stage, minutes: event.minutes, starts_at: event.starts_at });
         if (!claim.claimed) continue;
         const release = async () => {
           try { await localApi(`/outlook/events/${event.id}/release/`, "POST", { stage: event.stage, starts_at: event.starts_at, claimed_at: claim.claimed_at }); }
@@ -292,7 +343,8 @@ function setupOutlook({ app, ipcMain, safeStorage, shell, Notification, getWindo
         };
         if (!enabled || version !== stateVersion) { await release(); break; }
         try {
-          const notification = new Notification({ title: event.stage === "before" ? "Reunião dentro de 5 minutos" : "A reunião começa agora", body: event.title });
+          const when = event.minutes >= 1440 ? "1 dia" : event.minutes >= 60 ? `${event.minutes / 60} hora${event.minutes === 60 ? "" : "s"}` : `${event.minutes} minutos`;
+          const notification = new Notification({ title: event.minutes ? `Reunião dentro de ${when}` : "A reunião começa agora", body: event.title });
           retainedNotifications.add(notification);
           notification.on("close", () => retainedNotifications.delete(notification));
           notification.on("failed", () => { retainedNotifications.delete(notification); release(); });
@@ -320,4 +372,4 @@ function setupOutlook({ app, ipcMain, safeStorage, shell, Notification, getWindo
   app.once("before-quit", () => { clearInterval(syncTimer); clearInterval(reminderTimer); clearTimeout(initialTimer); cancelLogin?.(); });
 }
 
-module.exports = { setupOutlook };
+module.exports = { setupOutlook, readOutlookJson };

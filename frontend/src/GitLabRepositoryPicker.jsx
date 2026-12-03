@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
 import { api } from "./api";
-import MultiSelect from "./MultiSelect";
+import Select from "./Select";
 
 export const REPOSITORIES_CHANGED = "gitlab-repositories-changed";
+export const LOCAL_SOURCE_ID = "local";
 
 function validateRepositories(value) {
   if (!value || (!Array.isArray(value.repositories) && typeof value.enabled !== "boolean")) {
@@ -16,7 +17,7 @@ function validateRepositories(value) {
 
 /** Broadcast acknowledged selection changes so every mounted view uses the same repositories. */
 export function publishRepositories(value) {
-  window.dispatchEvent(new CustomEvent(REPOSITORIES_CHANGED, { detail: value }));
+  window.dispatchEvent(new CustomEvent(REPOSITORIES_CHANGED, { detail: validateRepositories(value) }));
 }
 
 export function useGitLabRepositories(onError) {
@@ -48,11 +49,13 @@ export function useGitLabRepositories(onError) {
 
 export default function GitLabRepositoryPicker({ onError }) {
   const state = useGitLabRepositories(onError);
-  if (!state.repositories.length && !state.error) return null;
   const all = state.selected_ids === null;
-  return <div className="gitlab-repository-picker"><label>Repositórios GitLab
-    <MultiSelect label="Repositórios GitLab visíveis" placeholder="Nenhum repositório selecionado" options={[{ id: 0, name: "Todos os repositórios" }, ...state.repositories]}
-      value={all ? [0] : state.selected_ids} disabled={state.loading || state.saving}
-      onChange={(ids) => state.save(ids.includes(0) && !all ? null : ids.filter((id) => id !== 0))}/>
+  return <div className="gitlab-repository-picker"><label>Origem das tarefas
+    <Select aria-label="Origem das tarefas visíveis" value={all ? "all" : state.selected_ids.length === 1 ? String(state.selected_ids[0]) : "multiple"} disabled={state.loading || state.saving}
+      onChange={(event) => state.save(event.target.value === "all" ? null : [event.target.value === LOCAL_SOURCE_ID ? LOCAL_SOURCE_ID : Number(event.target.value)])}>
+      <option value="all">Todos</option><option value={LOCAL_SOURCE_ID}>Locais</option>
+      {state.selected_ids?.length !== 1 && !all && <option value="multiple" disabled>{state.selected_ids?.length ? "Várias origens (seleção anterior)" : "Nenhuma origem"}</option>}
+      {state.repositories.map((repository) => <option key={repository.id} value={repository.id}>{repository.name}</option>)}
+    </Select>
   </label>{state.error && <small role="alert">{state.error}</small>}</div>;
 }

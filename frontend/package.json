@@ -39,6 +39,7 @@
       {"from": "../models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx", "to": "models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx"}
     ],
     "win": {"target": "nsis", "icon": "build/icon.ico"},
+    "nsis": {"include": "build/installer.nsh", "perMachine": false},
     "directories": {"output": "release"}
   }
 }

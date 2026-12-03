@@ -7,15 +7,70 @@ from django.db.models import Q
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
+from django.core.validators import URLValidator
+from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework.exceptions import ValidationError
 
-from notetaker.models import AppSetting, CaptureSession, OutlookEvent
+from notetaker.models import AppSetting, CaptureSession, OutlookEvent, OutlookSeries
+
+
+NOTIFICATION_MINUTES = (1440, 240, 120, 60, 30, 15, 10, 5, 0)
+DEFAULT_NOTIFICATIONS = [5, 0]
+
+
+def validate_notifications(value):
+    """Keep at most two distinct offsets, ordered from earliest to latest."""
+    if not isinstance(value, list) or len(value) > 2 or any(type(item) is not int or item not in NOTIFICATION_MINUTES for item in value) or len(set(value)) != len(value):
+        raise ValidationError("Escolhe até dois avisos distintos nos intervalos disponíveis.")
+    return sorted(value, reverse=True)
+
+
+def notification_offsets(event):
+    if event.notification_minutes is not None:
+        return event.notification_minutes
+    if event.series_id and event.series.notification_minutes is not None:
+        return event.series.notification_minutes
+    return DEFAULT_NOTIFICATIONS
+
+
+def event_available(event):
+    return not event.cancelled and event.details.get("response") != "declined" and not (event.series_id and event.series.unavailable)
+
+
+def event_details(value):
+    """Accept only the small read-only Graph metadata contract, never HTML or tokens."""
+    if not isinstance(value, dict):
+        raise ValidationError("Detalhes Outlook inválidos.")
+    response = value.get("response", "none")
+    responses = {"none", "organizer", "tentativelyAccepted", "accepted", "declined", "notResponded"}
+    if not isinstance(response, str) or response not in responses:
+        raise ValidationError("Resposta Outlook inválida.")
+    people = value.get("attendees", [])
+    if not isinstance(people, list) or len(people) > 500:
+        raise ValidationError("Participantes Outlook inválidos.")
+    def person(item):
+        if not isinstance(item, dict):
+            raise ValidationError("Participante Outlook inválido.")
+        result = {key: item.get(key, "") for key in ("name", "email", "type", "response")}
+        if any(not isinstance(text, str) or len(text) > 320 for text in result.values()):
+            raise ValidationError("Participante Outlook inválido.")
+        return result
+    location, join_url = value.get("location", ""), value.get("join_url", "")
+    if not isinstance(location, str) or len(location) > 1000 or not isinstance(join_url, str) or len(join_url) > 2048:
+        raise ValidationError("Local ou ligação da reunião inválidos.")
+    if join_url:
+        try:
+            URLValidator(schemes=["https"])(join_url)
+        except DjangoValidationError:
+            raise ValidationError("Ligação da reunião inválida.")
+    return {"response": response, "organizer": person(value.get("organizer", {})), "attendees": [person(item) for item in people], "location": location, "join_url": join_url}
 
 
 def require_schema():
     """Keep the optional integration inactive until its separately approved migration exists."""
-    if OutlookEvent._meta.db_table not in connection.introspection.table_names():
-        raise ValidationError("A integração Outlook aguarda a criação e aplicação da migration.")
+    tables = connection.introspection.table_names()
+    if OutlookEvent._meta.db_table not in tables or OutlookSeries._meta.db_table not in tables:
+        raise ValidationError("A integração Outlook requer a atualização da base de dados. Instala a versão com a migration aplicada.")
 
 
 def has_outlook_event(session_id):
@@ -79,6 +134,21 @@ def sync_events(data):
     events = data.get("events")
     if not isinstance(events, list) or len(events) > 20000:
         raise ValidationError("Lista de eventos inválida.")
+    series_states = data.get("series", [])
+    if not isinstance(series_states, list) or len(series_states) > 20000:
+        raise ValidationError("Lista de séries inválida.")
+    series_by_id = {}
+    for item in series_states:
+        if not isinstance(item, dict) or not isinstance(item.get("remote_id"), str) or not item["remote_id"] or len(item["remote_id"]) > 1024 or not isinstance(item.get("unavailable"), bool):
+            raise ValidationError("Série Outlook inválida.")
+        title = item.get("title", "")
+        if not isinstance(title, str) or len(title) > 240 or item["remote_id"] in series_by_id:
+            raise ValidationError("Série Outlook inválida ou repetida.")
+        defaults = {"unavailable": item["unavailable"]}
+        if title:
+            defaults["title"] = title
+        series, _ = OutlookSeries.objects.update_or_create(account_id=config["account_id"], remote_id=item["remote_id"], defaults=defaults)
+        series_by_id[item["remote_id"]] = series
     seen = set()
     for item in events:
         if not isinstance(item, dict):
@@ -94,6 +164,10 @@ def sync_events(data):
         if not isinstance(item.get("all_day"), bool) or not isinstance(item.get("cancelled"), bool):
             raise ValidationError("Estado de evento inválido.")
         seen.add(remote_id)
+        series_id = item.get("series_id")
+        if series_id is not None and (not isinstance(series_id, str) or series_id not in series_by_id):
+            raise ValidationError("A série da ocorrência não foi consultada.")
+        details = event_details(item.get("details", {}))
         event, created = OutlookEvent.objects.get_or_create(
             account_id=config["account_id"], remote_id=remote_id,
             defaults={"title": title, "starts_at": starts_at, "ends_at": ends_at},
@@ -104,6 +178,8 @@ def sync_events(data):
             event.before_notified_at = event.start_notified_at = None
         for field in ("title", "all_day", "cancelled"):
             setattr(event, field, item[field])
+        event.series = series_by_id.get(series_id)
+        event.details = details
         event.starts_at, event.ends_at = starts_at, ends_at
         event.save()
         # Preserve personal edits, but keep an untouched scheduled title in sync.
@@ -111,6 +187,9 @@ def sync_events(data):
             prepared = CaptureSession.objects.filter(pk=event.session_id, status=CaptureSession.Status.SCHEDULED)
             prepared.filter(title=old_title).update(title=title)
             prepared.update(started_at=starts_at)
+            if event.series_id and event.series.organization_configured:
+                CaptureSession.objects.filter(pk=event.session_id).update(project_id=event.series.project_id)
+                event.session.tags.set(event.series.tags.all())
     OutlookEvent.objects.filter(
         account_id=config["account_id"], starts_at__lt=end, ends_at__gt=start,
     ).exclude(remote_id__in=seen).update(cancelled=True)
@@ -128,24 +207,66 @@ def prepare_meeting(event_id):
     event = get_object_or_404(OutlookEvent.objects.select_for_update(), pk=event_id, account_id=config.get("account_id", ""))
     if event.session_id:
         return event.session
-    if event.cancelled:
-        raise ValidationError("Esta reunião foi cancelada no Outlook.")
+    if not event_available(event):
+        raise ValidationError("Esta reunião foi cancelada, removida ou recusada no Outlook.")
     preferred = AppSetting.objects.filter(key="default_language").values_list("value", flat=True).first()
     event.session = CaptureSession.objects.create(
         title=event.title, started_at=event.starts_at, status=CaptureSession.Status.SCHEDULED,
         language=preferred if preferred in CaptureSession.Language.values else CaptureSession.Language.PORTUGUESE,
     )
+    if event.series_id and event.series.organization_configured:
+        event.session.project_id = event.series.project_id
+        event.session.save(update_fields=["project"])
+        event.session.tags.set(event.series.tags.all())
     event.save(update_fields=["session"])
     return event.session
 
 
 def due_events():
-    """Do not replay stale alerts after a shutdown or emit timed alerts for all-day events."""
+    """Bound reminder scanning to configured offsets and a short delivery grace period."""
     now = timezone.now()
     config = configuration()
     if not config.get("enabled"):
         return OutlookEvent.objects.none()
-    return OutlookEvent.objects.filter(account_id=config["account_id"], cancelled=False, all_day=False).filter(
-        Q(starts_at__gt=now, starts_at__lte=now + timedelta(minutes=5), before_notified_at__isnull=True)
-        | Q(starts_at__lte=now, starts_at__gt=now - timedelta(minutes=5), start_notified_at__isnull=True)
-    )
+    return OutlookEvent.objects.select_related("series").filter(account_id=config["account_id"], cancelled=False, all_day=False, starts_at__gt=now - timedelta(minutes=5), starts_at__lte=now + timedelta(days=1)).filter(Q(series__isnull=True) | Q(series__unavailable=False))
+
+
+def due_alerts(event, now=None):
+    """Use two durable slots; never replay a missed day/hour reminder at meeting start."""
+    if not event_available(event) or event.all_day:
+        return []
+    now = now or timezone.now()
+    result = []
+    for stage, minutes in zip(("before", "start"), notification_offsets(event)):
+        trigger = event.starts_at - timedelta(minutes=minutes)
+        deadline = min(trigger + timedelta(minutes=5), event.starts_at) if minutes else trigger + timedelta(minutes=5)
+        if trigger <= now < deadline and getattr(event, f"{stage}_notified_at") is None:
+            result.append({"stage": stage, "minutes": minutes})
+    return result
+
+
+@transaction.atomic
+def set_notifications(event_id, data):
+    """Persist local per-occurrence or series reminders without contacting Microsoft."""
+    AppSetting.objects.filter(key="outlook_connection").update(updated_at=timezone.now())
+    config = configuration()
+    event = get_object_or_404(OutlookEvent.objects.select_related("series"), pk=event_id, account_id=config.get("account_id", ""))
+    minutes = validate_notifications(data.get("minutes"))
+    scope = data.get("scope", "occurrence")
+    if not isinstance(scope, str) or scope not in {"occurrence", "series"} or (scope == "series" and not event.series_id):
+        raise ValidationError("Âmbito de avisos inválido.")
+    if scope == "series":
+        occurrences = list(event.series.events.select_related("series"))
+        changed_ids = [occurrence.pk for occurrence in occurrences if notification_offsets(occurrence) != minutes]
+        event.series.notification_minutes = minutes
+        event.series.save(update_fields=["notification_minutes"])
+        event.series.events.update(notification_minutes=None)
+        event.series.events.filter(pk__in=changed_ids).update(before_notified_at=None, start_notified_at=None)
+    else:
+        changed = notification_offsets(event) != minutes
+        event.notification_minutes = minutes
+        if changed:
+            event.before_notified_at = event.start_notified_at = None
+        event.save(update_fields=["notification_minutes", "before_notified_at", "start_notified_at"])
+    event.refresh_from_db()
+    return event

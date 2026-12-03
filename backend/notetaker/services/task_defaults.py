@@ -3,6 +3,36 @@ from rest_framework.exceptions import ValidationError
 from notetaker.models import AppSetting, Tag
 
 
+def preferences_key(repository_id=None):
+    """Keep repository preferences independent while preserving local task defaults."""
+    return f"task_preferences_{repository_id}" if repository_id is not None else "task_preferences_local"
+
+
+def preferences(repository_id=None):
+    """Fall back to the existing settings until this repository is configured."""
+    config = AppSetting.objects.filter(key=preferences_key(repository_id)).values_list("value", flat=True).first()
+    if not isinstance(config, dict):
+        config = AppSetting.objects.filter(key="task_preferences").values_list("value", flat=True).first()
+    return config if isinstance(config, dict) else {}
+
+
+def validate_preference_setting(key, value):
+    """Validate scoped settings on every API write and reject disconnected destinations."""
+    if key in ("task_preferences", "task_preferences_local"):
+        return validate_preferences(value)
+    if key == "task_group_by_label":
+        if type(value) is not bool:
+            raise ValidationError("Indica true ou false para agrupar por etiqueta.")
+        return value
+    if key.startswith("task_preferences_"):
+        from .gitlab_repositories import repository
+        identifier = key.removeprefix("task_preferences_")
+        config = repository(identifier, required=True)
+        if key != preferences_key(config.pk):
+            raise ValidationError("Repositório inválido para as configurações de tarefas.")
+        return validate_preferences(value)
+
+
 def validate_preferences(value):
     """Reject malformed criteria before saving user-configurable task views."""
     # Accept the legacy defaultView key for compatibility, without applying its old rule.
@@ -49,9 +79,8 @@ def apply_task_defaults(task):
     """Add explicit default labels while preserving selected and imported memberships."""
     if task.creation_source == task.CreationSource.GITLAB:
         return
-    config = AppSetting.objects.filter(key="task_preferences").values_list("value", flat=True).first()
-    if not isinstance(config, dict):
-        return
+    from .gitlab_repositories import destination_id
+    config = preferences(destination_id(task))
     identifiers = set(config.get("defaultTags", []))
     if identifiers:
         task.tags.add(*Tag.objects.filter(pk__in=identifiers))

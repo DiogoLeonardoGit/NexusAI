@@ -3,7 +3,7 @@ const { randomBytes, createHash } = require("crypto");
 const { spawn } = require("child_process");
 const path = require("path");
 const { MeetingDetector } = require("./meeting-detector.cjs");
-const { setupOutlook } = require("./outlook.cjs");
+const { setupOutlook, readOutlookJson } = require("./outlook.cjs");
 
 const isDev = !app.isPackaged;
 // Keep development shortcuts and taskbar grouping separate from the installed app.
@@ -20,6 +20,7 @@ const appDisplayName = "Nexus AI";
 const userDataPath = path.join(app.getPath("appData"), appDisplayName);
 let powerSaveBlockerId = null;
 const activeNotifications = new Set();
+const taskReminderNotices = new Map();
 let captureReminder = null;
 
 // Retire old prompts, including those already stored in Windows Action Center.
@@ -351,12 +352,16 @@ app.whenReady().then(() => {
   setupOutlook({ app, ipcMain, safeStorage, shell, Notification, getWindow: () => mainWindow,
     localApi: async (route, method = "GET", body) => {
       const response = await fetch(apiBase + route, {
-        method, signal: AbortSignal.timeout(30000),
-        headers: { "X-Local-Token": apiToken, "Content-Type": "application/json" },
+        method, redirect: "error", signal: AbortSignal.timeout(30000),
+        headers: { Accept: "application/json", "X-Local-Token": apiToken, "Content-Type": "application/json" },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       });
-      const result = await response.json();
-      if (!response.ok) throw new Error(typeof result === "string" ? result : result.detail || (Array.isArray(result) ? result.join(" ") : "Não foi possível atualizar a integração Outlook no serviço local."));
+      const source = `Serviço local Outlook ${route}`;
+      const result = await readOutlookJson(response, source);
+      if (!response.ok) {
+        const detail = typeof result === "string" ? result : typeof result?.detail === "string" ? result.detail : Array.isArray(result) ? result.filter((item) => typeof item === "string").join(" ") : "Não foi possível atualizar a integração Outlook no serviço local.";
+        throw new Error(`${source} (HTTP ${response.status}): ${detail}`);
+      }
       return result;
     },
   });
@@ -432,21 +437,51 @@ ipcMain.handle("notification:capture:dismiss", (event) => {
   dismissCaptureReminder();
   return true;
 });
-ipcMain.handle("notification:show", (event, payload) => {
+/** Use authenticated loopback requests for native reminder actions while the window is minimized. */
+async function reminderRequest(id, action = "") {
+  if (!Number.isSafeInteger(id) || id < 1) throw new Error("Lembrete inválido.");
+  const response = await fetch(`${apiBase}/reminders/${id}/${action ? `${action}/` : ""}`, {
+    method: action ? "POST" : "GET", redirect: "error", signal: AbortSignal.timeout(15000),
+    headers: { "X-Local-Token": apiToken, Accept: "application/json" },
+  });
+  const result = await readOutlookJson(response, "Serviço local de lembretes");
+  if (!response.ok) throw new Error(typeof result?.detail === "string" ? result.detail : "Não foi possível atualizar o lembrete.");
+  return result;
+}
+
+ipcMain.handle("notification:show", async (event, payload) => {
   if (event.sender !== mainWindow?.webContents) return false;
   if (!Notification.isSupported()) return false;
   const isCaptureReminder = payload.target?.kind === "capture-reminder";
+  const reminderId = payload.target?.reminder_id;
+  const isTaskReminder = payload.target?.kind === "task" && Number.isSafeInteger(reminderId);
+  let recurring = false;
+  if (isTaskReminder) {
+    const reminder = await reminderRequest(reminderId);
+    // Superseded, cancelled and silenced claims need neither a notification nor another delivery attempt.
+    if (reminder.task !== payload.target.object_id || reminder.silenced_at || reminder.status === "cancelled" || ["done", "cancelled"].includes(reminder.task_status) || reminder.notified_at !== payload.target.claimed_at) return { skipped: true };
+    recurring = reminder.repeat_interval_minutes > 0;
+  }
   if (isCaptureReminder) dismissCaptureReminder();
   const notification = new Notification({
     title: payload.title, body: payload.body,
     ...(isCaptureReminder ? {
       actions: [{ type: "button", text: "Sim" }, { type: "button", text: "Não" }],
-    } : {}),
+    } : recurring ? { actions: [{ type: "button", text: "Silenciar lembrete" }] } : {}),
   });
   if (isCaptureReminder) captureReminder = notification;
   // Retain each notification until Windows dismisses it or delivers its click.
   activeNotifications.add(notification);
-  const release = () => activeNotifications.delete(notification);
+  if (isTaskReminder) {
+    if (!taskReminderNotices.has(reminderId)) taskReminderNotices.set(reminderId, new Set());
+    taskReminderNotices.get(reminderId).add(notification);
+  }
+  const release = () => {
+    activeNotifications.delete(notification);
+    const notices = taskReminderNotices.get(reminderId);
+    notices?.delete(notification);
+    if (notices && !notices.size) taskReminderNotices.delete(reminderId);
+  };
   notification.on("close", release);
   notification.on("failed", release);
   if (isCaptureReminder) notification.on("action", (details) => {
@@ -459,6 +494,16 @@ ipcMain.handle("notification:show", (event, payload) => {
       });
     }
   });
+  if (recurring) notification.on("action", async (details) => {
+    if (details.actionIndex !== 0) return;
+    try {
+      await reminderRequest(reminderId, "silence");
+      for (const notice of [...(taskReminderNotices.get(reminderId) || [])]) notice.close();
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("notification:action", { kind: "task-reminder", reminder_id: reminderId });
+    } catch (failure) {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("notification:action", { kind: "task-reminder", error: failure.message });
+    }
+  });
   notification.on("click", () => {
     release();
     if (!mainWindow || mainWindow.isDestroyed()) return;
@@ -467,8 +512,15 @@ ipcMain.handle("notification:show", (event, payload) => {
     mainWindow.focus();
     mainWindow.webContents.send("notification:open", payload.target || {});
   });
-  notification.show();
-  return true;
+  if (!isTaskReminder) { notification.show(); return true; }
+  // A failed native delivery releases its durable reservation in the renderer for retry.
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { notification.close(); release(); resolve(false); }, 10000);
+    notification.once("show", () => { clearTimeout(timer); resolve(true); });
+    notification.once("failed", () => { clearTimeout(timer); resolve(false); });
+    try { notification.show(); }
+    catch (failure) { clearTimeout(timer); release(); reject(failure); }
+  });
 });
 ipcMain.handle("export:pdf", async (_event, { defaultPath }) => {
   const suggestedPath = defaultPath

@@ -2,8 +2,11 @@ from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_dyn
 
 
 datas = collect_data_files("dateparser")
+# Django discovers migrations at runtime, including inside the frozen backend.
+datas += collect_data_files("notetaker", include_py_files=True, includes=["migrations/*.py"])
+datas += collect_data_files("django.contrib.contenttypes", include_py_files=True, includes=["migrations/*.py"])
 binaries = collect_dynamic_libs("ctranslate2")
-hiddenimports = collect_submodules("config") + collect_submodules("notetaker")
+hiddenimports = collect_submodules("config") + collect_submodules("notetaker") + ["django.core.management.commands.migrate"]
 
 fw_datas, fw_binaries, fw_hidden = collect_all("faster_whisper")
 datas += fw_datas

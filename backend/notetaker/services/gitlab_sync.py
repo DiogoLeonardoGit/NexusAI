@@ -49,7 +49,7 @@ def publish_task(task, repository_id=None):
             raise ValidationError({"detail": "Escolhe um utilizador GitLab para atribuir este ticket. Um nome escrito fica apenas na app."})
         from .gitlab_repositories import destination
         config = destination(task, repository_id)
-        if not config.enabled or not gitlab.writes_enabled() or not gitlab.has_token():
+        if not check_enabled(config) or not gitlab.writes_enabled(config) or not gitlab.has_token():
             raise ValidationError({"detail": "Ativa a sincronização e a escrita e configura o token GitLab."})
         client = gitlab.GitLabClient(config, allow_writes=True)
         user = client.get("/user")
@@ -182,7 +182,8 @@ def queue_task(task):
         link = task.gitlab
     except GitLabTask.DoesNotExist:
         return
-    if not link.active or link.hidden:
+    from .gitlab_repositories import is_detached
+    if (not link.active and not is_detached(link.connection)) or link.hidden:
         raise ValidationError({"detail": "Esta tarefa já não está disponível para sincronização."})
     retain_local_start_date(link)
     current = local_state(task)
@@ -299,8 +300,8 @@ def sync_labels(config, client):
 
 def check_enabled(config):
     """Re-read the switch between requests and before any remote write."""
-    config.refresh_from_db(fields=["enabled"])
-    return config.enabled
+    from .gitlab_repositories import is_detached
+    return GitLabConnection.objects.filter(pk=1, enabled=True, base_url=config.base_url).exists() and not is_detached(config)
 
 
 def _synchronize_connection(*, send_updates=None, config=None):
@@ -312,11 +313,11 @@ def _synchronize_connection(*, send_updates=None, config=None):
         return {"busy": True}
     try:
         config = config or connection()
-        if not config.enabled:
+        if not check_enabled(config):
             return {"disabled": True}
         if send_updates is None:
-            send_updates = gitlab.writes_enabled()
-        if send_updates and not gitlab.writes_enabled():
+            send_updates = gitlab.writes_enabled(config)
+        if send_updates and not gitlab.writes_enabled(config):
             raise ValidationError({"detail": "Ativa o modo de escrita nas definições GitLab."})
         client = gitlab.GitLabClient(config, allow_writes=send_updates)
         started_at = timezone.now()
@@ -408,7 +409,7 @@ def _synchronize_connection(*, send_updates=None, config=None):
             ) if failed else ""
             config.save(update_fields=["last_sync_at", "error"])
             links = GitLabTask.objects.filter(connection=config)
-            return {"imported": imported, "updated": len(seen), "read_only": not gitlab.writes_enabled(),
+            return {"imported": imported, "updated": len(seen), "read_only": not gitlab.writes_enabled(config),
                     "sent": sent, "failed": failed, "pending": pending_links(config).count(),
                     "time_entries_sent": TaskTimeEntry.objects.filter(task__gitlab__connection=config,
                         sync_state=TaskTimeEntry.SyncState.SENT, synced_at__gte=started_at).count(),
@@ -434,7 +435,7 @@ def synchronize(*, send_updates=None, repository_id=None):
             return {"disabled": True}
         configs = [repository(repository_id)] if repository_id is not None else list(repositories())
         if not configs:
-            configs = [primary]
+            return {"disabled": True}
         if len(configs) == 1:
             return _synchronize_connection(send_updates=send_updates, config=configs[0])
         results = []
@@ -446,7 +447,7 @@ def synchronize(*, send_updates=None, repository_id=None):
             results.append({"repository_id": config.pk, "project_path": config.project_path, **result})
         totals = {key: sum(item.get(key, 0) for item in results) for key in
                   ("imported", "updated", "sent", "failed", "pending", "time_entries_sent", "conflicts")}
-        return {**totals, "read_only": not gitlab.writes_enabled(), "repositories": results}
+        return {**totals, "read_only": all(not gitlab.writes_enabled(config) for config in configs), "repositories": results}
     finally:
         sync_lock.release()
 

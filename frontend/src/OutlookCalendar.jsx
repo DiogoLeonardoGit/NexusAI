@@ -3,6 +3,60 @@ import ActionButton from "./ActionButton";
 import { useEffect, useMemo, useState } from "react";
 import { api } from "./api";
 import { CalendarGrid } from "./DateTimePicker";
+import Select from "./Select";
+
+const RESPONSES = { organizer: "Organizador", accepted: "Aceite", tentativelyAccepted: "Aceite provisoriamente", declined: "Recusada", notResponded: "Resposta pendente", none: "Sem resposta disponível" };
+const REMINDERS = [[1440, "1 dia antes"], [240, "4 horas antes"], [120, "2 horas antes"], [60, "1 hora antes"], [30, "30 minutos antes"], [15, "15 minutos antes"], [10, "10 minutos antes"], [5, "5 minutos antes"], [0, "Na hora"]];
+
+/** Display only metadata returned by Outlook; invitation responses are never changed here. */
+export function OutlookEventInfo({ event, expanded = false }) {
+  const [linkError, setLinkError] = useState("");
+  if (!event) return <span className="recurrence-badge">Não recorrente</span>;
+  const details = event.details || {};
+  return <div className="outlook-event-info">
+    <div className="outlook-event-badges"><span className={`recurrence-badge ${event.recurring ? "recurring" : ""}`}>{event.recurring ? "↻ Recorrente" : "Não recorrente"}</span><span className="response-badge">{RESPONSES[details.response] || RESPONSES.none}</span>{event.available === false && <span className="response-badge">Indisponível no Outlook</span>}</div>
+    {details.location && <p>Sala / local: {details.location}</p>}
+    {details.join_url && <a className="meeting-join-link" href={details.join_url} target="_blank" rel="noopener noreferrer" onClick={async (click) => {
+      if (!window.notetaker?.openOutlookMeeting) return;
+      click.preventDefault(); setLinkError("");
+      try { await window.notetaker.openOutlookMeeting(event.id); }
+      catch (failure) { setLinkError(failure.message); }
+    }}>Abrir ligação da reunião</a>}{linkError && <p role="alert">{linkError}</p>}
+    {expanded && <>
+      <p>Organizador: {details.organizer?.name || details.organizer?.email || "Não indicado"}{details.organizer?.name && details.organizer?.email && ` · ${details.organizer.email}`}</p>
+      {!details.join_url && <p>Ligação Teams / Webex não disponibilizada nos dados do Outlook.</p>}
+      <details className="outlook-invitees"><summary>Convidados do Outlook ({details.attendees?.length || 0})</summary>
+        <p>Informação apenas de leitura. As respostas são mostradas quando disponibilizadas pelo Outlook.</p>
+        {(details.attendees || []).map((person, index) => <div className="participant-row" key={`${person.email}-${index}`}><div><strong>{person.name || person.email || "Participante"}</strong>{person.email && <small>{person.email}</small>}</div><span>{person.type === "resource" ? "Sala / recurso · " : ""}{RESPONSES[person.response] || RESPONSES.none}</span></div>)}
+      </details>
+    </>}
+  </div>;
+}
+
+/** Configure two local reminder slots without granting calendar write permissions. */
+export function OutlookNotifications({ event, onSaved, onError }) {
+  const [values, setValues] = useState(["5", "0"]), [scope, setScope] = useState("occurrence"), [busy, setBusy] = useState(false), [notice, setNotice] = useState("");
+  const schedule = JSON.stringify(event?.notification_minutes || []);
+  useEffect(() => { setValues([0, 1].map((index) => event?.notification_minutes?.[index] == null ? "" : String(event.notification_minutes[index]))); setScope("occurrence"); setNotice(""); }, [event?.id, schedule]);
+  if (!event) return null;
+  const save = async (formEvent) => {
+    formEvent.preventDefault();
+    if (busy) return;
+    setBusy(true); setNotice("");
+    try { await api(`/outlook/events/${event.id}/notifications/`, { method: "POST", body: JSON.stringify({ minutes: values.filter((value) => value !== "").map(Number), scope }) }); await onSaved(); setNotice("Avisos guardados."); }
+    catch (failure) { onError(failure.message); }
+    finally { setBusy(false); }
+  };
+  return <form className="meeting-notification-settings" onSubmit={save}>
+    <h3>Notificações nesta aplicação</h3><p>Até dois avisos por reunião. Requer a aplicação aberta, mesmo minimizada.</p>
+    {event.all_day ? <p>Eventos de dia inteiro não emitem avisos com hora marcada.</p> : <>
+      <div className="meeting-notification-fields">{values.map((value, index) => <label key={index}>Aviso {index + 1}<Select aria-label={`Antecedência do aviso ${index + 1}`} disabled={busy} value={value} onChange={(change) => setValues((current) => current.map((item, slot) => slot === index ? change.target.value : item))}><option value="">Sem aviso</option>{REMINDERS.map(([minutes, label]) => <option key={minutes} value={minutes} disabled={values[1 - index] === String(minutes)}>{label}</option>)}</Select></label>)}
+      {event.recurring && <label>Aplicar a<Select value={scope} disabled={busy} onChange={(change) => setScope(change.target.value)}><option value="occurrence">Só esta reunião</option><option value="series">Toda a série</option></Select></label>}</div>
+      {scope === "series" && <p>Substitui os avisos de todas as ocorrências e aplica-se às próximas reuniões da série.</p>}
+      <ActionButton type="submit" disabled={busy}>{busy ? "A guardar…" : "Guardar avisos"}</ActionButton>
+    </>}{notice && <p role="status">{notice}</p>}
+  </form>;
+}
 
 function dayKey(date) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
@@ -38,6 +92,7 @@ export function UpcomingMeetings({ onOpen, onError }) {
     {!collapsed && <>
     {loading ? <p role="status"><span className="spinner"/>A consultar o calendário…</p> : error ? <p role="status">Calendário indisponível: {error}</p> : !events.length ? <p>Sem reuniões nos próximos sete dias.</p> : events.slice(0, 8).map((event) => <div className="outlook-event" key={event.id}>
       <strong>{event.title}</strong><p>{new Date(event.starts_at) <= new Date() && <strong>Em curso · </strong>}{event.all_day ? `${formatDate(event.starts_at)} · Todo o dia` : `${formatDateTime(event.starts_at)} – ${new Date(event.ends_at).toLocaleTimeString("pt-PT", { hour: "2-digit", minute: "2-digit" })}`}</p>
+      <OutlookEventInfo event={event}/>
       <ActionButton type="button" disabled={Boolean(busy)} onClick={() => open(event)}>{busy === event.id && <span className="spinner"/>}{event.session ? "Abrir reunião e notas" : "Preparar reunião"}</ActionButton>
     </div>)}
     </>}
@@ -145,6 +200,7 @@ export default function OutlookCalendar({ onPrepare, onError, target }) {
       {agenda.length === 0 && <p>Sem eventos neste dia.</p>}
       {agenda.map((event) => <div key={event.id} className={`outlook-event ${event.cancelled ? "cancelled" : ""} ${target?.outlookEventId === event.id ? "highlighted-segment" : ""}`}>
         <strong>{event.title}</strong>
+        <OutlookEventInfo event={event}/>
         <p>{event.all_day ? "Todo o dia" : `${new Date(event.starts_at).toLocaleTimeString("pt-PT", { hour: "2-digit", minute: "2-digit" })} – ${new Date(event.ends_at).toLocaleTimeString("pt-PT", { hour: "2-digit", minute: "2-digit" })}`}{event.cancelled && " · Cancelada no Outlook"}</p>
         <ActionButton disabled={Boolean(busy) || (event.cancelled && !event.session)} onClick={() => prepare(event)}>{busy === String(event.id) ? "A abrir…" : event.session ? "Abrir reunião e notas" : "Preparar reunião"}</ActionButton>
       </div>)}
