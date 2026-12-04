@@ -1,6 +1,9 @@
 """Persist complete calendar snapshots and prepare meetings without starting capture."""
 
 from datetime import timedelta
+import html
+import re
+from urllib.parse import urlsplit
 
 from django.db import connection, transaction
 from django.db.models import Q
@@ -18,6 +21,51 @@ NOTIFICATION_MINUTES = (1440, 240, 120, 60, 30, 15, 10, 5, 0)
 DEFAULT_NOTIFICATIONS = [5, 0]
 
 
+def meeting_series(meeting):
+    """Prefer the user's local association without rewriting Outlook's series identity."""
+    if meeting.recurring_series_id:
+        return meeting.recurring_series
+    event = getattr(meeting, "outlook_event", None)
+    return event.series if event and event.series_id else None
+
+
+def series_meetings(series):
+    return CaptureSession.objects.filter(Q(recurring_series=series) | Q(recurring_series__isnull=True, outlook_event__series=series))
+
+
+def event_series(event):
+    return event.session.recurring_series if event.session_id and event.session.recurring_series_id else event.series
+
+
+def series_events(series):
+    return OutlookEvent.objects.filter(Q(session__recurring_series=series) | Q(session__recurring_series__isnull=True, series=series))
+
+
+def meeting_location(location, join_url):
+    """Recover explicit Teams/Webex links in room names and remove duplicate location text."""
+    location = html.unescape(location)
+    candidates = re.findall(r'https://[^\s<>";]+', location, flags=re.IGNORECASE)
+    for candidate in candidates:
+        candidate = candidate.rstrip(".,)]}")
+        try:
+            parsed = urlsplit(candidate)
+            host = (parsed.hostname or "").lower()
+            supported = any(host == domain or host.endswith("." + domain) for domain in ("webex.com", "teams.microsoft.com", "teams.live.com", "teams.cloud.microsoft"))
+            URLValidator(schemes=["https"])(candidate)
+        except (ValueError, DjangoValidationError):
+            continue
+        if supported and not parsed.username and not parsed.password:
+            if not join_url:
+                join_url = candidate
+            location = location.replace(candidate, "")
+    parts = [part.strip(" ,;·-\t\r\n") for part in re.split(r"[;·\r\n]+", location)]
+    unique = {}
+    for part in parts:
+        if part:
+            unique.setdefault(part.casefold(), part)
+    return " · ".join(unique.values()), join_url
+
+
 def validate_notifications(value):
     """Keep at most two distinct offsets, ordered from earliest to latest."""
     if not isinstance(value, list) or len(value) > 2 or any(type(item) is not int or item not in NOTIFICATION_MINUTES for item in value) or len(set(value)) != len(value):
@@ -28,8 +76,9 @@ def validate_notifications(value):
 def notification_offsets(event):
     if event.notification_minutes is not None:
         return event.notification_minutes
-    if event.series_id and event.series.notification_minutes is not None:
-        return event.series.notification_minutes
+    series = event_series(event)
+    if series and series.notification_minutes is not None:
+        return series.notification_minutes
     return DEFAULT_NOTIFICATIONS
 
 
@@ -63,6 +112,7 @@ def event_details(value):
             URLValidator(schemes=["https"])(join_url)
         except DjangoValidationError:
             raise ValidationError("Ligação da reunião inválida.")
+    location, join_url = meeting_location(location, join_url)
     return {"response": response, "organizer": person(value.get("organizer", {})), "attendees": [person(item) for item in people], "location": location, "join_url": join_url}
 
 
@@ -187,9 +237,10 @@ def sync_events(data):
             prepared = CaptureSession.objects.filter(pk=event.session_id, status=CaptureSession.Status.SCHEDULED)
             prepared.filter(title=old_title).update(title=title)
             prepared.update(started_at=starts_at)
-            if event.series_id and event.series.organization_configured:
-                CaptureSession.objects.filter(pk=event.session_id).update(project_id=event.series.project_id)
-                event.session.tags.set(event.series.tags.all())
+            series = event_series(event)
+            if series and series.organization_configured:
+                CaptureSession.objects.filter(pk=event.session_id).update(project_id=series.project_id)
+                event.session.tags.set(series.tags.all())
     OutlookEvent.objects.filter(
         account_id=config["account_id"], starts_at__lt=end, ends_at__gt=start,
     ).exclude(remote_id__in=seen).update(cancelled=True)
@@ -253,15 +304,16 @@ def set_notifications(event_id, data):
     event = get_object_or_404(OutlookEvent.objects.select_related("series"), pk=event_id, account_id=config.get("account_id", ""))
     minutes = validate_notifications(data.get("minutes"))
     scope = data.get("scope", "occurrence")
-    if not isinstance(scope, str) or scope not in {"occurrence", "series"} or (scope == "series" and not event.series_id):
+    series = event_series(event)
+    if not isinstance(scope, str) or scope not in {"occurrence", "series"} or (scope == "series" and not series):
         raise ValidationError("Âmbito de avisos inválido.")
     if scope == "series":
-        occurrences = list(event.series.events.select_related("series"))
+        occurrences = list(series_events(series).select_related("series", "session__recurring_series"))
         changed_ids = [occurrence.pk for occurrence in occurrences if notification_offsets(occurrence) != minutes]
-        event.series.notification_minutes = minutes
-        event.series.save(update_fields=["notification_minutes"])
-        event.series.events.update(notification_minutes=None)
-        event.series.events.filter(pk__in=changed_ids).update(before_notified_at=None, start_notified_at=None)
+        series.notification_minutes = minutes
+        series.save(update_fields=["notification_minutes"])
+        series_events(series).update(notification_minutes=None)
+        series_events(series).filter(pk__in=changed_ids).update(before_notified_at=None, start_notified_at=None)
     else:
         changed = notification_offsets(event) != minutes
         event.notification_minutes = minutes

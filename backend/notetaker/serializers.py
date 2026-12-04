@@ -28,6 +28,7 @@ from .models import (
     TranscriptSegment,
     transcript_segment_sort_key,
 )
+from .services.outlook_sync import event_details, event_series, meeting_series, notification_offsets, series_meetings
 
 
 class TranscriptSegmentSerializer(serializers.ModelSerializer):
@@ -123,6 +124,23 @@ class ProcessingStatusSerializer(serializers.Serializer):
 class CaptureSessionSerializer(serializers.ModelSerializer):
     processing = serializers.SerializerMethodField()
     outlook = serializers.SerializerMethodField()
+    series = serializers.SerializerMethodField()
+    series_title = serializers.SerializerMethodField()
+
+    def get_series(self, instance):
+        series = meeting_series(instance)
+        return series.pk if series else None
+
+    def get_series_title(self, instance):
+        series = meeting_series(instance)
+        return series.title if series else ""
+
+    def validate_recurring_series(self, value):
+        if value is not None:
+            from .services.outlook_sync import configuration
+            if value.account_id != configuration().get("account_id") or value.unavailable:
+                raise serializers.ValidationError("Seleciona uma série disponível da conta Outlook ligada.")
+        return value
 
     def get_outlook(self, instance):
         event = getattr(instance, "outlook_event", None)
@@ -132,18 +150,30 @@ class CaptureSessionSerializer(serializers.ModelSerializer):
     def update(self, instance, validated_data):
         """Share local project/labels across existing and future occurrences of a series."""
         organization_changed = bool({"project", "tags"} & validated_data.keys())
-        if organization_changed:
+        association_changed = "recurring_series" in validated_data
+        if organization_changed or association_changed:
             AppSetting.objects.filter(key="outlook_connection").update(updated_at=timezone.now())
+        previous_event = getattr(instance, "outlook_event", None) if association_changed else None
+        previous_offsets = notification_offsets(previous_event) if previous_event else None
         instance = super().update(instance, validated_data)
-        event = getattr(instance, "outlook_event", None)
-        if organization_changed and event and event.series_id:
-            series = OutlookSeries.objects.select_for_update().get(pk=event.series_id)
+        if previous_event:
+            previous_event.session = instance
+            if previous_offsets != notification_offsets(previous_event):
+                previous_event.before_notified_at = previous_event.start_notified_at = None
+                previous_event.save(update_fields=["before_notified_at", "start_notified_at"])
+        series = meeting_series(instance)
+        if association_changed and series and series.organization_configured and not organization_changed:
+            instance.project_id = series.project_id
+            instance.save(update_fields=["project"])
+            instance.tags.set(series.tags.all())
+        if organization_changed and series:
+            series = OutlookSeries.objects.select_for_update().get(pk=series.pk)
             series.project_id = instance.project_id
             series.organization_configured = True
             series.save(update_fields=["project", "organization_configured"])
             tag_ids = list(instance.tags.values_list("pk", flat=True))
             series.tags.set(tag_ids)
-            meetings = CaptureSession.objects.filter(outlook_event__series=series)
+            meetings = series_meetings(series)
             meetings.update(project_id=series.project_id)
             for meeting in meetings:
                 meeting.tags.set(tag_ids)
@@ -318,20 +348,24 @@ class CaptureSessionDetailSerializer(CaptureSessionSerializer):
         """Meeting context is independent of the global repository presentation filter."""
         from .services.gitlab_repositories import available_tasks
         meeting_ids = self.get_series_session_ids(instance) or [instance.pk]
-        tasks = available_tasks(Task.objects.filter(session_id__in=meeting_ids).select_related("session", "source_segment", "gitlab").prefetch_related("tags", "time_entries"))
+        series = meeting_series(instance)
+        scope = Q(session_id__in=meeting_ids)
+        if series:
+            scope |= Q(series=series)
+        tasks = available_tasks(Task.objects.filter(scope).select_related("session", "series__project", "source_segment", "gitlab").prefetch_related("tags", "time_entries"))
         return TaskSerializer(tasks, many=True).data
 
     def get_series_session_ids(self, instance):
-        event = getattr(instance, "outlook_event", None)
-        if not event or not event.series_id:
+        series = meeting_series(instance)
+        if not series:
             return []
-        return list(event.series.events.filter(session__isnull=False).values_list("session_id", flat=True))
+        return list(series_meetings(series).values_list("pk", flat=True))
 
     def get_series_notes(self, instance):
-        event = getattr(instance, "outlook_event", None)
-        if not event or not event.series_id:
+        series = meeting_series(instance)
+        if not series:
             return []
-        notes = Note.objects.filter(Q(series_id=event.series_id) | Q(session__outlook_event__series_id=event.series_id)).distinct()
+        notes = Note.objects.filter(Q(series=series) | Q(session__in=series_meetings(series))).distinct()
         return NoteSerializer(notes, many=True).data
 
     def get_notes(self, instance):
@@ -356,9 +390,24 @@ class OutlookEventSerializer(serializers.ModelSerializer):
     recurring = serializers.SerializerMethodField()
     notification_minutes = serializers.SerializerMethodField()
     available = serializers.SerializerMethodField()
+    details = serializers.SerializerMethodField()
+    series = serializers.SerializerMethodField()
+    source_series = serializers.IntegerField(source="series_id", read_only=True, allow_null=True)
+    series_associated = serializers.SerializerMethodField()
+
+    def get_details(self, instance):
+        # Normalize cached location text too, so older Webex invitations need no resynchronization.
+        return event_details(instance.details)
+
+    def get_series(self, instance):
+        series = event_series(instance)
+        return series.pk if series else None
+
+    def get_series_associated(self, instance):
+        return bool(instance.session_id and instance.session.recurring_series_id)
 
     def get_recurring(self, instance):
-        return instance.series_id is not None
+        return event_series(instance) is not None
 
     def get_notification_minutes(self, instance):
         from .services.outlook_sync import notification_offsets
@@ -370,7 +419,7 @@ class OutlookEventSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = OutlookEvent
-        fields = ("id", "title", "starts_at", "ends_at", "all_day", "cancelled", "session", "series", "recurring", "details", "available", "notification_minutes", "before_notified_at", "start_notified_at")
+        fields = ("id", "title", "starts_at", "ends_at", "all_day", "cancelled", "session", "series", "source_series", "series_associated", "recurring", "details", "available", "notification_minutes", "before_notified_at", "start_notified_at")
         read_only_fields = fields
 
 
@@ -382,7 +431,7 @@ class NoteSerializer(serializers.ModelSerializer):
         if instance.session_id:
             return instance.session_id
         if instance.series_id:
-            return instance.series.events.filter(session__isnull=False).values_list("session_id", flat=True).first()
+            return series_meetings(instance.series).order_by("started_at", "pk").values_list("pk", flat=True).first()
         return None
 
     def validate(self, attrs):
@@ -473,8 +522,10 @@ class TaskSerializer(serializers.ModelSerializer):
     gitlab_repository_id = serializers.SerializerMethodField()
     milestone_id = serializers.IntegerField(min_value=1, allow_null=True, required=False, write_only=True)
     milestone = serializers.SerializerMethodField()
-    # Project is derived from the meeting; the legacy model field is not exposed.
-    project = serializers.IntegerField(source="session.project_id", read_only=True, allow_null=True, default=None)
+    # Global tasks inherit the series project; occurrence tasks retain their meeting's project.
+    project = serializers.SerializerMethodField()
+    series_title = serializers.CharField(source="series.title", read_only=True, default="")
+    series_meeting_id = serializers.SerializerMethodField()
     gitlab = serializers.SerializerMethodField()
     gitlab_export = serializers.SerializerMethodField()
     time_tracking = serializers.SerializerMethodField()
@@ -494,6 +545,25 @@ class TaskSerializer(serializers.ModelSerializer):
     reminder_repeat_interval_minutes = serializers.SerializerMethodField()
     reminder_silenced_at = serializers.SerializerMethodField()
     reminder_next_at = serializers.SerializerMethodField()
+
+    def get_project(self, instance):
+        if instance.series_id:
+            return instance.series.project_id
+        return instance.session.project_id if instance.session_id else None
+
+    def get_series_meeting_id(self, instance):
+        """Provide a local meeting anchor without assigning a global task to one occurrence."""
+        if instance.series_id:
+            return series_meetings(instance.series).order_by("started_at", "pk").values_list("pk", flat=True).first()
+        return None
+
+    def validate_series(self, value):
+        """Allow global tasks only in an available series belonging to the linked account."""
+        if value is not None:
+            from .services.outlook_sync import configuration
+            if value.account_id != configuration().get("account_id") or value.unavailable:
+                raise serializers.ValidationError("Seleciona uma série disponível da conta Outlook ligada.")
+        return value
 
     def validate_estimate_seconds(self, value):
         """Estimates use the same whole-minute precision as manual time records."""
@@ -566,6 +636,10 @@ class TaskSerializer(serializers.ModelSerializer):
 
     def validate(self, attrs):
         from .services.gitlab_repositories import destination, is_detached
+        session = attrs.get("session", getattr(self.instance, "session", None))
+        series = attrs.get("series", getattr(self.instance, "series", None))
+        if session is not None and series is not None:
+            raise serializers.ValidationError("Uma tarefa pertence a uma reunião ou é global da série, não às duas.")
         if "repository_id" in attrs:
             identifier = attrs.pop("repository_id")
             if identifier is None and self.instance and hasattr(self.instance, "gitlab"):
@@ -594,7 +668,7 @@ class TaskSerializer(serializers.ModelSerializer):
                 if local:
                     attrs["_local_milestone"] = {"id": milestone_id, "title": selected["title"], "base_url": config.base_url, "project_id": project_id}
         if "project" in self.initial_data:
-            raise serializers.ValidationError({"project": "Associa a tarefa a uma reunião. O projeto é determinado pela reunião."})
+            raise serializers.ValidationError({"project": "O projeto da tarefa é determinado pela reunião ou série associada."})
         # A single task edit may include planning and an additive time entry.
         if self.instance is None and "time_entry" in attrs:
             raise serializers.ValidationError("Cria a tarefa antes de registar tempo.")

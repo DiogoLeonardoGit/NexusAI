@@ -401,6 +401,13 @@ function readGitLabToken() {
   }
 }
 
+// Only a masked hint crosses IPC; the saved token remains in the main process.
+ipcMain.handle("gitlab:token-preview", (event) => {
+  if (event.sender !== mainWindow?.webContents) throw new Error("Pedido de credencial inválido.");
+  const { token } = readGitLabToken();
+  return token.length > 6 ? `${token.slice(0, 3)}****${token.slice(-3)}` : token ? "****" : "";
+});
+
 ipcMain.handle("gitlab:token", async (event, value) => {
   if (event.sender !== mainWindow?.webContents || typeof value !== "string" || value.length > 4096 || /[\r\n]/.test(value)) {
     throw new Error("Pedido de credencial inválido.");

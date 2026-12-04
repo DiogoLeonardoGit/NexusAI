@@ -24,6 +24,7 @@ urlpatterns = [
     path("task-images/<str:name>", views.task_image),
     path("outlook/", views.outlook_settings),
     path("outlook/sync/", views.outlook_snapshot),
+    path("outlook/series/", views.outlook_series),
     path("gitlab/", views.gitlab_settings),
     path("gitlab/repositories/", views.gitlab_repositories),
     path("gitlab/check/", views.gitlab_connection_check),

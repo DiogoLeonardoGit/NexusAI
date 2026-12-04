@@ -24,6 +24,7 @@ class Tag(models.Model):
 class CaptureSession(models.Model):
     project = models.ForeignKey(Project, null=True, blank=True, on_delete=models.SET_NULL)
     tags = models.ManyToManyField(Tag, blank=True)
+    recurring_series = models.ForeignKey("OutlookSeries", related_name="associated_meetings", null=True, blank=True, on_delete=models.SET_NULL)
 
     class Language(models.TextChoices):
         PORTUGUESE = "pt", "Português"
@@ -227,6 +228,7 @@ class Task(models.Model):
     session = models.ForeignKey(
         CaptureSession, related_name="tasks", null=True, blank=True, on_delete=models.SET_NULL
     )
+    series = models.ForeignKey(OutlookSeries, related_name="tasks", null=True, blank=True, on_delete=models.SET_NULL)
     source_segment = models.ForeignKey(
         TranscriptSegment, null=True, blank=True, on_delete=models.SET_NULL
     )

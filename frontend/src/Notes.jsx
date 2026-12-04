@@ -23,8 +23,9 @@ function readNoteOrder() {
 export default function Notes({ notes, sessions, projects, refresh, onError, onOpenSource, targetId, OrganizationMenu, meeting: scopeMeeting = null }) {
   const [kind, setKind] = useState("personal"), [query, setQuery] = useState("");
   const [project, setProject] = useState("");
-  const [scope, setScope] = useState("meeting");
-  const seriesId = scopeMeeting?.outlook?.series;
+  const [scope, setScope] = useState("series");
+  const seriesId = scopeMeeting?.series;
+  useEffect(() => { if (!seriesId && scope === "global") setScope("series"); }, [seriesId, scope]);
   const [order, setOrder] = useState(readNoteOrder), [dropTarget, setDropTarget] = useState(null);
   const draggedNote = useRef(null);
   const [draft, setDraft] = useState(null), [busy, setBusy] = useState(false);
@@ -49,7 +50,7 @@ export default function Notes({ notes, sessions, projects, refresh, onError, onO
   const visible = ordered.filter((note) => {
     const meeting = sessions.find((item) => item.id === note.session);
     const shared = seriesId && note.series === seriesId;
-    const inScope = !scopeMeeting || (shared && scope !== "occurrence") || (scope !== "shared" && (note.session === scopeMeeting.id || (scope === "series" && scopeMeeting.series_session_ids?.includes(note.session))));
+    const inScope = !scopeMeeting || (scope === "global" ? shared : scope === "occurrence" ? !note.series && note.session === scopeMeeting.id : shared || (!note.series && note.session === scopeMeeting.id));
     return inScope &&
       (Boolean(scopeMeeting) || kind === "all" || (kind === "meeting" ? Boolean(note.session || note.series) : !note.session && !note.series)) &&
       (Boolean(scopeMeeting) || !project || String(note.project ?? meeting?.project) === project) &&
@@ -82,14 +83,14 @@ export default function Notes({ notes, sessions, projects, refresh, onError, onO
           session: draft.series ? null : draft.session ? Number(draft.session) : null, series: draft.series || null, project: draft.project ? Number(draft.project) : null }),
       });
       setDraft(null); setKind("all"); setQuery(""); setProject(""); setHighlight(saved.id);
-      if (scopeMeeting && ((saved.series && scope === "occurrence") || (!saved.series && scope === "shared"))) setScope("meeting");
+      if (scopeMeeting && saved.series && scope === "occurrence") setScope("series");
       await refresh();
     } catch (error) { onError(error.message); }
     finally { setBusy(false); }
   };
   // Confirm permanent deletion through the existing API, then refresh all note views.
   const deleteNote = async (note) => {
-    if (locked || !window.confirm(`Eliminar a nota “${note.title || (note.series ? "Nota persistente" : note.session ? "Nota de reunião" : "Nota pessoal") }”? ${note.series ? "A nota será removida de todas as reuniões da série. " : ""}Esta ação não pode ser anulada.`)) return;
+    if (locked || !window.confirm(`Eliminar a nota “${note.title || (note.series ? "Nota global" : note.session ? "Nota de reunião" : "Nota pessoal") }”? ${note.series ? "A nota será removida de todas as reuniões da série. " : ""}Esta ação não pode ser anulada.`)) return;
     setBusy(true); setDeletingId(note.id);
     try {
       await api(`/notes/${note.id}/`, { method: "DELETE" });
@@ -100,12 +101,20 @@ export default function Notes({ notes, sessions, projects, refresh, onError, onO
     finally { setBusy(false); setDeletingId(null); }
   };
   // Creation and inline editing share the same optional associations.
-  const draftSeries = draft?.series || sessions.find((item) => item.id === Number(draft?.session))?.outlook?.series || (draft?.session === scopeMeeting?.id ? seriesId : null);
-  const associationFields = draft && <div className="notes-filters">
-        {draftSeries && <label>Âmbito da nota<Select aria-label="Âmbito da nota" disabled={locked} value={draft.series ? "series" : "occurrence"} onChange={(event) => setDraft({ ...draft, source_meeting_id: Number(draft.session) || draft.source_meeting_id || scopeMeeting?.id, series: event.target.value === "series" ? draftSeries : null, session: event.target.value === "series" ? "" : scopeMeeting?.id || draft.source_meeting_id || sessions.find((item) => item.outlook?.series === draftSeries)?.id || "" })}><option value="occurrence">Só esta reunião</option><option value="series">Persistente — toda a série</option></Select></label>}
-        {!draft.series && <label>Reunião<Select disabled={locked} value={draft.session || ""} onChange={(event) => setDraft({ ...draft, session: event.target.value, source_meeting_id: Number(event.target.value) || null, series: null })}><option value="">Sem reunião — nota pessoal</option>{sessions.map((item) => <option key={item.id} value={item.id}>{item.title || "Reunião sem título"}</option>)}</Select></label>}
-        {draft.series && <p>Esta nota é partilhada por todas as reuniões da série. Editar ou eliminar afeta a nota em todas elas.</p>}
-        <label>Projeto<Select disabled={locked} value={draft.project || ""} onChange={(event) => setDraft({ ...draft, project: event.target.value })}><option value="">{draft.session ? "Da reunião" : "Sem projeto"}</option>{projects.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</Select></label>
+  const associationSessions = scopeMeeting && !sessions.some((item) => item.id === scopeMeeting.id) ? [scopeMeeting, ...sessions] : sessions;
+  const draftSeries = draft?.series || associationSessions.find((item) => item.id === Number(draft?.session))?.series || (draft?.session === scopeMeeting?.id ? seriesId : null);
+  // Keep the chosen occurrence visible in the draft; shared notes are still saved with session=null.
+  const draftMeetingId = draft?.session || (draft?.series && scopeMeeting?.series === draft.series ? scopeMeeting.id : null) || draft?.source_meeting_id ||
+    (draft?.series ? associationSessions.find((item) => item.series === draft.series)?.id : null) || "";
+  const associationFields = draft && <div className="notes-filters notes-associations">
+        <label>Reunião<Select aria-label="Reunião da nota" disabled={locked || Boolean(draft.series)} value={draftMeetingId} onChange={(event) => setDraft({ ...draft, session: event.target.value, source_meeting_id: Number(event.target.value) || null, series: null })}>
+          <option value="">{draft.series ? draft.series_title || "Série de reuniões" : "Sem reunião — nota pessoal"}</option>
+          {draftMeetingId && !associationSessions.some((item) => item.id === Number(draftMeetingId)) && <option value={draftMeetingId}>Reunião da série</option>}
+          {associationSessions.map((item) => <option key={item.id} value={item.id}>{item.title || "Reunião sem título"}</option>)}
+        </Select></label>
+        <label>Projeto<Select disabled={locked} value={draft.project || ""} onChange={(event) => setDraft({ ...draft, project: event.target.value })}><option value="">{!draft.series && draft.session ? "Da reunião" : "Sem projeto"}</option>{projects.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</Select></label>
+        {draftSeries && <label>Âmbito da nota<Select aria-label="Âmbito da nota" disabled={locked} value={draft.series ? "series" : "occurrence"} onChange={(event) => setDraft({ ...draft, source_meeting_id: Number(draftMeetingId) || null, session: draftMeetingId, series: event.target.value === "series" ? draftSeries : null })}><option value="occurrence">Apenas desta reunião</option><option value="series">Global — toda a série</option></Select></label>}
+        {draft.series && <p className="note-series-notice">Esta nota é global à série. Editar ou eliminar afeta todas as reuniões da série.</p>}
       </div>;
   const editor = draft && !draft.id && <form className="card note-editor" onSubmit={save}>
       <h3>Nova nota</h3>
@@ -115,8 +124,7 @@ export default function Notes({ notes, sessions, projects, refresh, onError, onO
       <div className="form-actions"><ActionButton className="primary-action" disabled={locked || !draft.body.trim()}>{busy && deletingId === null ? "A guardar…" : "Guardar nota"}</ActionButton><ActionButton type="button" className="secondary-action" disabled={locked} onClick={() => setDraft(null)}>Cancelar</ActionButton></div>
     </form>;
   return <div className={`notes-workspace ${scopeMeeting ? "meeting-notes" : ""}`}>
-    <div className="notes-toolbar">{scopeMeeting ? <h3>Notas pessoais</h3> : <nav className="section-tabs" aria-label="Origem das notas">{[["all", "Todas"], ["meeting", "De reuniões"], ["personal", "Pessoais"]].map(([value, label]) => <ActionButton type="button" key={value} disabled={locked} className={kind === value ? "active" : ""} aria-pressed={kind === value} onClick={() => setKind(value)}>{label}</ActionButton>)}</nav>}<ActionButton type="button" className="primary-action" disabled={locked} onClick={() => setDraft({ ...emptyNote(scopeMeeting), ...(seriesId && scope === "shared" ? { series: seriesId, session: "" } : {}) })}>Nova nota</ActionButton></div>
-    {seriesId && <nav className="section-tabs" aria-label="Notas da recorrência">{[["meeting", "Reunião + persistentes"], ["occurrence", "Só esta reunião"], ["shared", "Só persistentes"], ["series", "Toda a série"]].map(([value, label]) => <ActionButton type="button" key={value} className={scope === value ? "active" : ""} aria-pressed={scope === value} onClick={() => setScope(value)}>{label}</ActionButton>)}</nav>}
+    <div className="notes-toolbar">{scopeMeeting ? <nav className="section-tabs" aria-label="Notas da reunião">{[["global", "Apenas globais"], ["occurrence", "Apenas desta reunião"], ["series", "Globais + desta reunião"]].map(([value, label]) => <ActionButton type="button" key={value} disabled={locked || (value === "global" && !seriesId)} className={scope === value ? "active" : ""} aria-pressed={scope === value} onClick={() => setScope(value)}>{label}</ActionButton>)}</nav> : <nav className="section-tabs" aria-label="Origem das notas">{[["all", "Todas"], ["meeting", "De reuniões"], ["personal", "Pessoais"]].map(([value, label]) => <ActionButton type="button" key={value} disabled={locked} className={kind === value ? "active" : ""} aria-pressed={kind === value} onClick={() => setKind(value)}>{label}</ActionButton>)}</nav>}<ActionButton type="button" className="primary-action" disabled={locked} onClick={() => setDraft({ ...emptyNote(scopeMeeting), ...(scopeMeeting && scope === "global" && seriesId ? { series: seriesId } : {}) })}>Nova nota</ActionButton></div>
     <div className="notes-filters">
       <label>Pesquisar<input type="search" value={query} placeholder="Título ou conteúdo…" onChange={(event) => setQuery(event.target.value)}/></label>
       {!scopeMeeting && <label>Projeto<Select value={project} onChange={(event) => setProject(event.target.value)}><option value="">Todos</option>{projects.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</Select></label>}
@@ -135,10 +143,10 @@ export default function Notes({ notes, sessions, projects, refresh, onError, onO
           onDragStart={(event) => { draggedNote.current = note.id; event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/plain", String(note.id)); }}
           onDragEnd={() => { draggedNote.current = null; setDropTarget(null); }}
           onKeyDown={(event) => { const offset = event.key === "ArrowUp" ? -1 : event.key === "ArrowDown" ? 1 : 0; if (!offset) return; event.preventDefault(); const destination = visible[visible.findIndex((item) => item.id === note.id) + offset]; if (destination) moveNote(note.id, destination.id); }}>⠿</ActionButton>
-          {isEditing ? <input className="note-title-input" aria-label="Título da nota" maxLength={240} disabled={locked} value={draft.title} placeholder={note.series ? "Nota persistente" : note.session ? "Nota de reunião" : "Nota pessoal"} onChange={(event) => setDraft({ ...draft, title: event.target.value })}/> : <h3>{note.title || (note.series ? "Nota persistente" : note.session ? "Nota de reunião" : "Nota pessoal")}</h3>}
+          {isEditing ? <input className="note-title-input" aria-label="Título da nota" maxLength={240} disabled={locked} value={draft.title} placeholder={note.series ? "Nota global" : note.session ? "Nota de reunião" : "Nota pessoal"} onChange={(event) => setDraft({ ...draft, title: event.target.value })}/> : <h3>{note.title || (note.series ? "Nota global" : note.session ? "Nota de reunião" : "Nota pessoal")}</h3>}
           <div className="form-actions">{isEditing ? <><ActionButton type="submit" className="text-button" disabled={locked || !draft.body.trim()}>{busy ? "A guardar…" : "Concluir"}</ActionButton><ActionButton type="button" className="text-button secondary-text" disabled={locked} onClick={() => setDraft(null)}>Cancelar</ActionButton></> : <><ActionButton type="button" className="text-button" disabled={locked} onClick={() => setDraft({ ...note, title: note.title || "" })}>Editar</ActionButton><ActionButton type="button" className="text-button danger" disabled={locked} onClick={() => deleteNote(note)}>{deletingId === note.id ? "A eliminar…" : "Eliminar"}</ActionButton></>}</div></div>
         {isEditing ? <MarkdownEditor className="note-content-editor" aria-label="Conteúdo da nota" required disabled={locked} value={draft.body} onChange={(event) => setDraft((current) => ({ ...current, body: event.target.value }))} onError={onError} onUploadingChange={setUploading}/> : <GitLabCommentBody className="note-body note-markdown" localImagesOnly text={note.body}/>}
-        {isEditing ? associationFields : <div className="note-meta"><small>{note.series ? `Persistente · ${note.series_title || "Série de reuniões"}` : note.session ? meeting?.title || "Nota de reunião" : "Nota pessoal"} · {formatDateTime(note.updated_at)}</small>
+        {isEditing ? associationFields : <div className="note-meta"><small>{note.series ? `Global · ${note.series_title || "Série de reuniões"}` : note.session ? meeting?.title || "Nota de reunião" : "Nota pessoal"} · {formatDateTime(note.updated_at)}</small>
           {note.source_meeting_id && !scopeMeeting && <ActionButton type="button" className="text-button" onClick={() => onOpenSource({ kind: "note", object_id: note.id, meeting_id: note.source_meeting_id })}>Ver na reunião</ActionButton>}
           <OrganizationMenu item={note} sessions={note.series ? undefined : sessions} projects={projects} onSave={async (changes) => {
             try { await api(`/notes/${note.id}/`, { method: "PATCH", body: JSON.stringify(changes) }); await refresh(); }

@@ -180,9 +180,8 @@ function TaskViewSettings({ preferences, sections = [], tags = [], repository, r
     [items[index], items[target]] = [items[target], items[index]]; change({ [key]: items });
   };
   return <section className="task-view-settings"><h3>Vistas e filtros de tarefas</h3>
-    <label className="task-label-grouping"><input type="checkbox" checked={preferences.groupByLabel} disabled={preferences.loading || preferences.savingGrouping || Boolean(preferences.loadError)} onChange={(event) => preferences.setGroupByLabel(event.target.checked)}/><span>Agrupar por label<small>Agrupar tarefas das origens selecionadas pela etiqueta atribuída. Os filtros de cada origem são mantidos.</small></span></label>
+    <label className="task-label-grouping"><input type="checkbox" className="task-selection" checked={preferences.groupByLabel} disabled={preferences.loading || preferences.savingGrouping || Boolean(preferences.loadError)} onChange={(event) => preferences.setGroupByLabel(event.target.checked)}/><span><strong>Agrupar por label</strong><small>Agrupar tarefas das origens selecionadas pela etiqueta atribuída. Os filtros de cada origem são mantidos.</small></span></label>
     {!repository ? <p role="status">Seleciona apenas uma origem para configurar: Locais ou um repositório.</p> : <>
-    <p>Estas configurações aplicam-se apenas {repository.local ? "às tarefas locais" : "ao repositório selecionado"}: <strong>{repository.name}</strong>.</p>
     {repository.local && <LocalTagManager tags={tags} refresh={refresh} onError={onError}/>}
     {preferences.loading ? <p role="status">A carregar configurações…</p> : preferences.loadError ? <p role="alert">{preferences.loadError} <ActionButton type="button" onClick={preferences.retry}>Tentar novamente</ActionButton></p> : <>
       <label>Etiquetas predefinidas para novas tarefas<MultiSelect label="Etiquetas predefinidas para novas tarefas" options={tags} value={config.defaultTags || []} onChange={(defaultTags) => change({ defaultTags })}/></label>
@@ -216,6 +215,7 @@ export default function TaskConfiguration({ repositories = [], sections, tags, r
     <label>Repositório a configurar<Select aria-label="Origem a configurar" value={origin} onChange={(event) => setOrigin(event.target.value)}>
       <option value={LOCAL_SOURCE_ID}>Locais</option>{repositories.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
     </Select></label>
+    {repository && <p className="repository-scope-notice">Estas configurações aplicam-se apenas {repository.local ? "às tarefas locais" : "ao repositório selecionado"}: <strong>{repository.name}</strong>.</p>}
     <TaskViewSettings key={repository?.id ?? "none"} repository={repository} preferences={preferences} sections={sections} tags={repository?.available_tag_ids ? tags.filter((tag) => repository.available_tag_ids.includes(tag.id)) : tags} refresh={refresh} onError={onError}/>
   </div>;
 }

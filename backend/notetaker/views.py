@@ -901,7 +901,7 @@ class TaskSectionViewSet(viewsets.ModelViewSet):
 
 
 class TaskViewSet(viewsets.ModelViewSet):
-    queryset = Task.objects.select_related("session", "source_segment", "gitlab").prefetch_related("tags", "time_entries").all()
+    queryset = Task.objects.select_related("session", "series__project", "source_segment", "gitlab").prefetch_related("tags", "time_entries").all()
     serializer_class = TaskSerializer
 
     @action(detail=False, methods=["post"], parser_classes=[MultiPartParser], url_path="description-uploads")
@@ -929,8 +929,20 @@ class TaskViewSet(viewsets.ModelViewSet):
         if owner:
             queryset = queryset.filter(owner=owner)
         if self.action == "list":
-            from .services.gitlab_repositories import available_tasks, visible_tasks
-            queryset = visible_tasks(available_tasks(queryset))
+            from .services.gitlab_repositories import available_tasks, repositories, visible_tasks
+            queryset = available_tasks(queryset)
+            scope = self.request.query_params.get("repository_scope")
+            # Dashboard filters never modify the saved selection used by other pages.
+            if scope is None:
+                queryset = visible_tasks(queryset)
+            elif scope == "all":
+                queryset = visible_tasks(queryset, identifiers=None)
+            elif scope == "local":
+                queryset = visible_tasks(queryset, identifiers=["local"])
+            else:
+                if len(scope) > 18 or not scope.isdecimal() or not repositories().filter(pk=int(scope)).exists():
+                    raise ValidationError({"repository_scope": "Seleciona um repositório vinculado, Locais ou Todos."})
+                queryset = visible_tasks(queryset, identifiers=[int(scope)])
         # Dated tasks come first; missing deadlines fall back to newest creation.
         return queryset.order_by(F("due_at").asc(nulls_last=True), "-created_at", "-pk")
 
@@ -1335,6 +1347,14 @@ def outlook_snapshot(request):
     return Response(outlook_sync.sync_events(request.data))
 
 
+@api_view(["GET"])
+def outlook_series(request):
+    """List cached series for local associations; no Microsoft writes or token exposure."""
+    outlook_sync.require_schema()
+    config = outlook_sync.configuration()
+    return Response(list(OutlookSeries.objects.filter(account_id=config.get("account_id", "")).order_by("title", "pk").values("id", "title", "unavailable")))
+
+
 class OutlookEventViewSet(viewsets.ReadOnlyModelViewSet):
     """Browse the offline calendar, prepare notes, and claim durable reminder deliveries."""
 
@@ -1343,7 +1363,7 @@ class OutlookEventViewSet(viewsets.ReadOnlyModelViewSet):
     def get_queryset(self):
         outlook_sync.require_schema()
         config = outlook_sync.configuration()
-        queryset = OutlookEvent.objects.select_related("series").filter(account_id=config.get("account_id", ""))
+        queryset = OutlookEvent.objects.select_related("series", "session__recurring_series").filter(account_id=config.get("account_id", ""))
         if self.action == "list":
             start, end = outlook_sync.date_range(self.request.query_params)
             queryset = queryset.filter(starts_at__lt=end, ends_at__gt=start, cancelled=False).filter(Q(series__isnull=True) | Q(series__unavailable=False)).filter(Q(details__response__isnull=True) | ~Q(details__response="declined"))
@@ -1495,10 +1515,11 @@ def _source(record):
     """Expose only retrieved records as navigable evidence."""
     item, kind = record["item"], record["kind"]
     session = item if kind == "session" else item.session
+    series = getattr(item, "series", None) if kind in ("note", "task") else None
     return {
         "id": f"{kind}-{item.pk}", "kind": kind, "object_id": item.pk,
         "meeting_id": session.pk if session else None,
-        "meeting_title": session.title if session else record["title"] or "Conteúdo pessoal",
+        "meeting_title": series.title if series else session.title if session else record["title"] or "Conteúdo pessoal",
         "segment_id": item.pk if kind == "segment" else None,
         "meeting_date": session.started_at.isoformat() if session else None,
         "speaker": item.speaker.label if kind == "segment" and item.speaker else kind,

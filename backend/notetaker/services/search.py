@@ -59,8 +59,11 @@ def _filtered(queryset, kind, filters):
             if field == "tag" and kind != "task":
                 return queryset.none()
             condition = Q(**{(meeting if field == "project" and kind == "task" else own) + lookup: filters[field]})
+            if field == "project" and kind == "task":
+                condition = Q(series__isnull=True, session__project_id=filters[field]) | Q(series__project_id=filters[field])
             if field == "project" and kind == "note":
                 condition |= Q(project__isnull=True, **{meeting + lookup: filters[field]})
+                condition |= Q(project__isnull=True, series__project_id=filters[field])
             queryset = queryset.filter(condition)
     if "participant" in filters:
         lookup = "speaker_id" if kind == "segment" else meeting + "speakers__id"
@@ -109,8 +112,8 @@ def retrieve(question, filters=None, *, expand=False, limit=50, offset=0, per_ki
     specifications = [
         ("segment", TranscriptSegment.objects.select_related("speaker", "session", "chunk", "session__project").prefetch_related("session__tags")),
         ("summary", Summary.objects.select_related("session", "session__project").prefetch_related("session__tags")),
-        ("note", Note.objects.select_related("session", "project", "session__project").prefetch_related("tags", "session__tags")),
-        ("task", Task.objects.select_related("session", "session__project").prefetch_related("tags", "session__tags")),
+        ("note", Note.objects.select_related("session", "project", "session__project", "series__project").prefetch_related("tags", "session__tags")),
+        ("task", Task.objects.select_related("session", "session__project", "series__project").prefetch_related("tags", "session__tags")),
         ("session", CaptureSession.objects.select_related("project").prefetch_related("tags")),
     ]
     records = []
@@ -122,11 +125,11 @@ def retrieve(question, filters=None, *, expand=False, limit=50, offset=0, per_ki
                 text = getattr(item, "text", getattr(item, "content", getattr(item, "body", getattr(item, "description", ""))))
                 if kind == "summary":
                     text += "\n" + "\n".join([*item.decisions, *item.open_questions])
-                # Tasks belong only to their meeting's project, including legacy rows.
-                project = (session.project if session else None) if kind == "task" else (
-                    getattr(item, "project", None) or (session.project if session else None))
+                series = getattr(item, "series", None) if kind in ("note", "task") else None
+                project = (series.project if series else session.project if session else None) if kind == "task" else (
+                    getattr(item, "project", None) or (series.project if series else None) or (session.project if session else None))
                 labels = list(item.tags.all()) if kind == "task" else []
-                metadata = f"{project.name if project else ''} {' '.join(tag.name for tag in labels)}"
+                metadata = f"{project.name if project else ''} {' '.join(tag.name for tag in labels)} {series.title if series else ''}"
                 if kind == "task":
                     status_words = {"todo": "pending pendente a fazer", "pending_confirmation": "pending pendente confirmar", "done": "completed concluida concluido", "cancelled": "cancelled cancelada cancelado"}
                     metadata += f" {status_words.get(item.status, item.status)} {item.owner_name} {item.evidence}"

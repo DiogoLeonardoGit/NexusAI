@@ -267,17 +267,19 @@ function setupOutlook({ app, ipcMain, safeStorage, shell, Notification, getWindo
     if (link.protocol !== "https:" || link.username || link.password) throw new Error("Ligação de reunião inválida.");
     await shell.openExternal(link.href);
   });
-  // Pausing is available during a sync: abort transport, preserve credentials and persist opt-out.
+  // Disconnect immediately, including during sync/login; cached meetings remain in the backend.
+  async function disconnect() {
+    stateVersion += 1; enabled = false; paused = true;
+    syncController?.abort(); cancelLogin?.();
+    for (const notification of retainedNotifications) notification.close();
+    persist({ client_id: credential.client_id, tenant: credential.tenant });
+    await persistState({ enabled: false });
+    error = "";
+    return status();
+  }
   handle("enabled", async (value) => {
     if (typeof value !== "boolean") throw new Error("Estado Outlook inválido.");
-    if (!value) {
-      stateVersion += 1; enabled = false; paused = true;
-      syncController?.abort(); cancelLogin?.();
-      for (const notification of retainedNotifications) notification.close();
-      await persistState({ enabled: false });
-      error = "";
-      return status();
-    }
+    if (!value) return disconnect();
     return exclusive(async () => {
       if (!credential.refresh_token) throw new Error("Liga primeiro a conta Outlook.");
       const version = ++stateVersion;
@@ -315,12 +317,7 @@ function setupOutlook({ app, ipcMain, safeStorage, shell, Notification, getWindo
     return { connected: true };
   }));
   handle("cancel", () => { cancelLogin?.(); return true; });
-  handle("disconnect", () => exclusive(async () => {
-    await persistState({ enabled: false });
-    stateVersion += 1; enabled = false; paused = true;
-    persist({ client_id: credential.client_id, tenant: credential.tenant });
-    return { connected: false };
-  }));
+  handle("disconnect", disconnect);
   handle("sync", (value) => exclusive(() => synchronize(value)));
 
   // Native scheduling continues while the window is minimized and claims survive app restarts.

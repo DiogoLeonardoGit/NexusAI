@@ -7,6 +7,7 @@ from notetaker.models import AppSetting, GitLabConnection
 
 SELECTION_KEY = "gitlab_visible_repositories"
 DETACHED_KEY = "gitlab_detached_repositories"
+_SAVED_SELECTION = object()
 
 
 def detached_ids():
@@ -95,9 +96,10 @@ def metadata(config):
             "available_tag_ids": list(config.gitlablabel_set.filter(project_id=config.project_id, available=True).values_list("tag_id", flat=True))}
 
 
-def visible_tasks(queryset):
-    """Filter imported and planned destinations consistently with the local origin."""
-    identifiers = selection()
+def visible_tasks(queryset, identifiers=_SAVED_SELECTION):
+    """Apply saved visibility by default, or an explicit read-only presentation scope."""
+    if identifiers is _SAVED_SELECTION:
+        identifiers = selection()
     if identifiers is None:
         return queryset
     if not identifiers:

@@ -18,6 +18,7 @@ contextBridge.exposeInMainWorld("notetaker", {
     return () => ipcRenderer.removeListener("meeting:detection", listener);
   },
   saveGitLabToken: (token) => ipcRenderer.invoke("gitlab:token", token),
+  gitLabTokenPreview: () => ipcRenderer.invoke("gitlab:token-preview"),
   openGitLab: (url) => ipcRenderer.invoke("gitlab:open", url),
   config: () => ipcRenderer.invoke("config:get"),
   onNotificationOpen: (callback) => {

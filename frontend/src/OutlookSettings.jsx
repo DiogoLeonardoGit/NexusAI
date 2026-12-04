@@ -1,5 +1,6 @@
 import { formatDateTime } from "./dates";
 import ActionButton from "./ActionButton";
+import MaskedSettingInput from "./MaskedSettingInput";
 import { useEffect, useRef, useState } from "react";
 
 /** Match the integration heading style with a decorative Outlook icon. */
@@ -50,32 +51,31 @@ export default function OutlookSettings({ onError }) {
   if (!window.notetaker?.outlookStatus) return <article className="card outlook-settings"><OutlookHeading title="Outlook"/><p>A ligação ao Outlook está disponível na aplicação de desktop.</p></article>;
   const changed = clientId.trim() !== status?.client_id || tenant.trim() !== status?.tenant;
   return <article className="card outlook-settings" aria-busy={Boolean(busy) || Boolean(status?.busy)}>
-    <OutlookHeading/>
+    <div className="gitlab-settings-heading"><OutlookHeading/><div className="gitlab-settings-badges"><span className={`gitlab-connection-badge ${status?.enabled ? "is-enabled" : ""}`}><i aria-hidden="true"/>{status?.enabled ? "Sincronização ativa" : "Sincronização desativada"}</span><span className="gitlab-mode-badge">Só leitura</span></div></div>
+    <dl className="gitlab-connection-details integration-connection-details">
+      <div><dt>Conta</dt><dd><strong>{status?.connected ? status.name : "Nenhuma conta ligada"}</strong><span>Conta autorizada no Outlook</span></dd></div>
+      <div><dt>Última sincronização</dt><dd><strong>{status?.last_sync_at ? formatDateTime(status.last_sync_at) : "Ainda não realizada"}</strong><span>{status?.enabled ? "Atualização a cada 60 segundos" : "Liga a conta para sincronizar o calendário"}</span></dd></div>
+    </dl>
     <p>Acesso apenas de leitura ao Outlook. As reuniões preparadas e as notas são guardadas nesta aplicação.</p>
-    <p>Liga o calendário para preparar notas e receber até dois avisos configuráveis por reunião. Por predefinição, os avisos são emitidos 5 minutos antes e à hora de início, com a aplicação aberta, mesmo minimizada.</p>
-    <p>{status?.connected ? `Conta ligada: ${status.name}` : "Nenhuma conta ligada."}</p>
-    {status?.connected && <p role="status">{status.enabled ? "Integração ativa: sincronização e avisos ligados." : "Integração desativada. A conta, o calendário guardado e as notas foram preservados."}</p>}
+    <p>Recebe até dois avisos configuráveis por reunião. Por predefinição, 5 minutos antes e à hora de início, com a aplicação aberta, mesmo minimizada.</p>
+    <details className="integration-configuration"><summary>Configurações</summary>
     <form onSubmit={(event) => { event.preventDefault(); run("configure", () => window.notetaker.configureOutlook({ client_id: clientId.trim(), tenant: tenant.trim() }), "Configuração guardada. Podes ligar a conta."); }}>
-      <label>Client ID<input value={clientId} onChange={(event) => setClientId(event.target.value)} disabled={Boolean(busy)} placeholder="ID da aplicação Microsoft Entra" required/></label>
-      <label>Tenant<input value={tenant} onChange={(event) => setTenant(event.target.value)} disabled={Boolean(busy)} placeholder="common ou Tenant ID" required/></label>
+      <MaskedSettingInput label="Client ID" value={clientId} onChange={(event) => setClientId(event.target.value)} disabled={Boolean(busy) || !status} placeholder="ID da aplicação Microsoft Entra" required/>
+      <MaskedSettingInput label="Tenant ID" value={tenant} onChange={(event) => setTenant(event.target.value)} disabled={Boolean(busy) || !status} placeholder="common ou Tenant ID" required/>
       <p>Guardar uma nova configuração desliga a conta atual.</p>
       <ActionButton type="submit" className="secondary-action" disabled={!status || Boolean(busy) || status.busy || !changed}>Guardar configuração</ActionButton>
     </form>
-    <div className="form-actions">
-      <ActionButton type="button" className="primary-action" disabled={!status?.client_id || changed || Boolean(busy) || status?.busy} onClick={() => run("connect", () => window.notetaker.connectOutlook(), "Conta ligada e calendário sincronizado.")}>{busy === "connect" ? "A aguardar autorização no browser…" : status?.connected ? "Voltar a ligar conta" : "Ligar conta Outlook"}</ActionButton>
-      {busy === "connect" && <ActionButton type="button" className="secondary-action" onClick={() => window.notetaker.cancelOutlookLogin().catch((error) => onError(error.message))}>Cancelar ligação</ActionButton>}
-      {status?.connected && <>
-        <ActionButton type="button" className="secondary-action" disabled={(Boolean(busy) && busy !== "sync") || (!status.enabled && status.busy)} onClick={() => run("toggle", () => window.notetaker.setOutlookEnabled(!status.enabled), status.enabled ? "Integração desativada. A conta e as notas foram preservadas." : "Integração ativada.")}>{status.enabled ? "Desativar integração" : "Ativar integração"}</ActionButton>
-        <ActionButton type="button" className="secondary-action" disabled={!status.enabled || Boolean(busy) || status.busy} onClick={() => run("sync", () => window.notetaker.syncOutlook(), "Calendário atualizado.")}>Sincronizar agora</ActionButton><ActionButton type="button" className="secondary-action" disabled={Boolean(busy) || status.busy} onClick={() => run("disconnect", () => window.notetaker.disconnectOutlook(), "Conta desligada. As notas existentes foram preservadas.")}>Desligar conta</ActionButton>
-      </>}
-    </div>
-    {status?.last_sync_at && <p>Última sincronização: {formatDateTime(status.last_sync_at)}</p>}
+    </details>
     {status?.error && <p role="alert">{status.error}</p>}
     {notice && <p role="status">{notice}</p>}
-    <details><summary>Como configurar a ligação</summary>
+    <details className="integration-configuration"><summary>Como configurar a ligação</summary>
       <p>No Microsoft Entra, regista uma aplicação com os tipos de conta que pretendes permitir. Adiciona a plataforma “Mobile and desktop applications” com o URI de redirecionamento <code>http://localhost/callback</code>.</p>
       <p>Nas permissões delegadas do Microsoft Graph, adiciona <code>User.Read</code> e <code>Calendars.ReadBasic</code>. A ligação pede também <code>offline_access</code> para renovar a sessão. Usa o Client ID e, para uma organização específica, o Tenant ID. Não é necessário criar um client secret.</p>
       <p>A organização pode exigir aprovação de um administrador. A integração consulta o calendário principal e não altera eventos no Outlook.</p>
     </details>
+    <div className="integration-footer">
+      {status?.connected ? <><ActionButton type="button" className="secondary-action" disabled={!status.enabled || Boolean(busy) || status.busy} onClick={() => run("sync", () => window.notetaker.syncOutlook(), "Calendário atualizado.")}>Forçar sincronização</ActionButton><ActionButton type="button" className="secondary-action" disabled={Boolean(busy) && busy !== "sync"} onClick={() => run("disconnect", () => window.notetaker.setOutlookEnabled(false), "Sincronização desativada e conta desligada. As reuniões e notas foram preservadas.")}>Desativar sincronização</ActionButton></> : <ActionButton type="button" className="primary-action" disabled={!status?.client_id || changed || Boolean(busy) || status?.busy} onClick={() => run("connect", () => window.notetaker.connectOutlook(), "Conta ligada e calendário sincronizado.")}>{busy === "connect" ? "A aguardar autorização no browser…" : "Ligar conta Outlook"}</ActionButton>}
+      {busy === "connect" && <ActionButton type="button" className="secondary-action" onClick={() => window.notetaker.cancelOutlookLogin().catch((error) => onError(error.message))}>Cancelar ligação</ActionButton>}
+    </div>
   </article>;
 }
