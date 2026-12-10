@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api } from "./api";
-import Select from "./Select";
+import MultiSelect from "./MultiSelect";
 
 export const REPOSITORIES_CHANGED = "gitlab-repositories-changed";
 export const LOCAL_SOURCE_ID = "local";
@@ -50,12 +50,10 @@ export function useGitLabRepositories(onError) {
 export default function GitLabRepositoryPicker({ onError }) {
   const state = useGitLabRepositories(onError);
   const all = state.selected_ids === null;
-  return <div className="gitlab-repository-picker"><label>Origem das tarefas
-    <Select aria-label="Origem das tarefas visíveis" value={all ? "all" : state.selected_ids.length === 1 ? String(state.selected_ids[0]) : "multiple"} disabled={state.loading || state.saving}
-      onChange={(event) => state.save(event.target.value === "all" ? null : [event.target.value === LOCAL_SOURCE_ID ? LOCAL_SOURCE_ID : Number(event.target.value)])}>
-      <option value="all">Todos</option><option value={LOCAL_SOURCE_ID}>Locais</option>
-      {state.selected_ids?.length !== 1 && !all && <option value="multiple" disabled>{state.selected_ids?.length ? "Várias origens (seleção anterior)" : "Nenhuma origem"}</option>}
-      {state.repositories.map((repository) => <option key={repository.id} value={repository.id}>{repository.name}</option>)}
-    </Select>
-  </label>{state.error && <small role="alert">{state.error}</small>}</div>;
+  const options = [{ id: LOCAL_SOURCE_ID, name: "Locais" }, ...state.repositories];
+  return <div className="gitlab-repository-picker"><div className="gitlab-repository-field"><span>Origem das tarefas</span>
+    <MultiSelect label="Origem das tarefas visíveis" options={options} value={all ? options.map((option) => option.id) : state.selected_ids}
+      disabled={state.loading || state.saving} onChange={state.save} onSelectAll={() => state.save(null)}
+      selectionSummary={all ? "Todos" : undefined} placeholder="Nenhuma origem" searchLabel="Pesquisar origens" noResultsMessage="Nenhuma origem encontrada."/>
+  </div>{state.error && <small role="alert">{state.error}</small>}</div>;
 }

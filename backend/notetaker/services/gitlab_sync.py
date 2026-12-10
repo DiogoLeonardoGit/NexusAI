@@ -2,6 +2,7 @@
 
 import logging
 import threading
+from copy import copy
 
 from django.db import close_old_connections, transaction
 from django.db.models import Q
@@ -345,6 +346,24 @@ def _synchronize_connection(*, send_updates=None, config=None):
                     if name not in labels:
                         labels[name] = Tag.objects.get_or_create(name=name)[0].pk
                 remote = remote_state(issue, link, client)
+                # Fetch label history before opening a SQLite write transaction.
+                # Preview the same merge on a copy, preserving the saved outbox.
+                history_date = None
+                preview = copy(link) if link else GitLabTask(
+                    task=Task(), connection=config, project_id=config.project_id, issue_iid=issue["iid"])
+                retain_local_start_date(preview)
+                if not preview.hidden:
+                    if "due_date" not in preview.snapshot:
+                        preview.snapshot["due_date"] = remote["due_date"]
+                        if preview.task.due_at:
+                            local_due = timezone.localtime(preview.task.due_at).date().isoformat()
+                            if local_due != remote["due_date"]:
+                                preview.pending.setdefault("due_date", local_due)
+                    preview_merged, preview_pending, preview_conflicts = merge_states(
+                        preview.snapshot, preview.pending, remote, preview.conflicts, config)
+                    start_label = gitlab.workflow(config).get("start_label", "")
+                    if start_label and start_label in preview_merged["labels"] and not preview_merged.get("start_date") and "start_date" not in preview_pending:
+                        history_date = client.ongoing_date(preview)
                 with transaction.atomic():
                     if link is None:
                         task = Task.objects.create(title=issue["title"], creation_source=Task.CreationSource.GITLAB)
@@ -357,16 +376,9 @@ def _synchronize_connection(*, send_updates=None, config=None):
                         imported += 1
                     seen.add(link.pk)
                     link.active = True
-                    retain_local_start_date(link)
+                    link.snapshot, link.pending, link.conflicts = preview.snapshot, preview.pending, preview.conflicts
                     if not link.hidden:
-                        # Seed the new baseline without discarding existing app deadlines.
-                        if "due_date" not in link.snapshot:
-                            link.snapshot["due_date"] = remote["due_date"]
-                            if link.task.due_at:
-                                local_due = timezone.localtime(link.task.due_at).date().isoformat()
-                                if local_due != remote["due_date"]:
-                                    link.pending.setdefault("due_date", local_due)
-                        merged, link.pending, link.conflicts = merge_states(link.snapshot, link.pending, remote, link.conflicts, config)
+                        merged, link.pending, link.conflicts = preview_merged, preview_pending, preview_conflicts
                         for name in merged["labels"]:
                             if name not in labels:
                                 labels[name] = Tag.objects.get_or_create(name=name)[0].pk
@@ -375,12 +387,8 @@ def _synchronize_connection(*, send_updates=None, config=None):
                         if closed and merged["state"] == "closed" and "state" not in link.pending:
                             link.task.completed_at = closed
                             link.task.save(update_fields=["completed_at"])
-                        # Recover history only for pre-existing labels with no start date.
-                        start_label = gitlab.workflow(config).get("start_label", "")
-                        if start_label and start_label in merged["labels"] and not merged.get("start_date") and "start_date" not in link.pending:
-                            date = client.ongoing_date(link)
-                            if date:
-                                remote["start_date"] = date
+                        if history_date:
+                            remote["start_date"] = history_date
                     link.snapshot = remote
                     link.remote_updated_at = parse_datetime(issue.get("updated_at") or "")
                     link.error = ""

@@ -2,7 +2,7 @@ from datetime import timedelta
 from pathlib import Path
 
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Prefetch, Q
 from django.utils import timezone
 from rest_framework import serializers
 
@@ -187,10 +187,12 @@ class CaptureSessionSerializer(serializers.ModelSerializer):
         return super().create(validated_data)
 
     def get_processing(self, instance):
-        jobs = instance.processingjob_set.all()
+        # Reuse the same rows for all counters; read views prefetch them for the whole page.
+        jobs = list(instance.processingjob_set.all())
+        chunks = list(instance.audio_chunks.all())
         post_jobs = []
         for kind in (ProcessingJob.Kind.DIARIZE, ProcessingJob.Kind.SUMMARIZE, ProcessingJob.Kind.EXTRACT):
-            latest = jobs.filter(kind=kind).order_by("-created_at").first()
+            latest = max((job for job in jobs if job.kind == kind), key=lambda job: job.created_at, default=None)
             if latest:
                 post_jobs.append(latest)
         stale_before = timezone.now() - timedelta(minutes=15)
@@ -199,28 +201,20 @@ class CaptureSessionSerializer(serializers.ModelSerializer):
         pending = sum(job.status == ProcessingJob.Status.PENDING for job in post_jobs)
         failed = sum(job.status == ProcessingJob.Status.FAILED for job in post_jobs) + stalled
         cancelled = sum(job.status == ProcessingJob.Status.CANCELLED for job in post_jobs)
-        total_chunks = instance.audio_chunks.count()
-        completed_chunks = instance.audio_chunks.filter(status="complete").count()
-        microphone_chunks = instance.audio_chunks.filter(source=AudioChunk.Source.MICROPHONE)
-        system_chunks = instance.audio_chunks.filter(source=AudioChunk.Source.SYSTEM)
-        total_audio_ms = sum(instance.audio_chunks.values_list("duration_ms", flat=True))
-        processed_audio_ms = sum(
-            instance.audio_chunks.filter(status=AudioChunk.Status.COMPLETE)
-            .values_list("duration_ms", flat=True)
-        )
+        total_chunks = len(chunks)
+        completed_chunks = sum(chunk.status == AudioChunk.Status.COMPLETE for chunk in chunks)
+        microphone_chunks = [chunk for chunk in chunks if chunk.source == AudioChunk.Source.MICROPHONE]
+        system_chunks = [chunk for chunk in chunks if chunk.source == AudioChunk.Source.SYSTEM]
+        total_audio_ms = sum(chunk.duration_ms for chunk in chunks)
+        processed_audio_ms = sum(chunk.duration_ms for chunk in chunks if chunk.status == AudioChunk.Status.COMPLETE)
         available_chunks = sum(bool(
             chunk.file_path and Path(chunk.file_path).is_file()
-        ) for chunk in instance.audio_chunks.all())
+        ) for chunk in chunks)
         retranscription_available = available_chunks > 0
-        active_chunks = instance.audio_chunks.filter(
-            status__in=[AudioChunk.Status.PENDING, AudioChunk.Status.PROCESSING]
-        ).count()
-        transcription_job = jobs.filter(
-            kind=ProcessingJob.Kind.TRANSCRIBE,
-            status__in=[ProcessingJob.Status.PENDING, ProcessingJob.Status.RUNNING],
-        ).order_by("created_at").first()
-        failed_chunks = instance.audio_chunks.filter(status=AudioChunk.Status.FAILED).count()
-        cancelled_chunks = instance.audio_chunks.filter(status=AudioChunk.Status.CANCELLED).count()
+        active_chunks = sum(chunk.status in (AudioChunk.Status.PENDING, AudioChunk.Status.PROCESSING) for chunk in chunks)
+        transcription_job = min((job for job in jobs if job.kind == ProcessingJob.Kind.TRANSCRIBE and job.status in (ProcessingJob.Status.PENDING, ProcessingJob.Status.RUNNING)), key=lambda job: job.created_at, default=None)
+        failed_chunks = sum(chunk.status == AudioChunk.Status.FAILED for chunk in chunks)
+        cancelled_chunks = sum(chunk.status == AudioChunk.Status.CANCELLED for chunk in chunks)
         chunks_finished = bool(total_chunks) and completed_chunks == total_chunks
         active_job = next(
             (
@@ -238,7 +232,7 @@ class CaptureSessionSerializer(serializers.ModelSerializer):
             (job for job in post_jobs if job.kind == ProcessingJob.Kind.SUMMARIZE),
             None,
         )
-        summary_exists = instance.summaries.filter(kind=Summary.Kind.MEETING).exists()
+        summary_exists = any(item.kind == Summary.Kind.MEETING for item in instance.summaries.all())
         summary_complete = (
             summary_job is not None
             and summary_job.status == ProcessingJob.Status.COMPLETE
@@ -307,10 +301,10 @@ class CaptureSessionSerializer(serializers.ModelSerializer):
                 "cancelled": cancelled,
                 "completed_chunks": completed_chunks,
                 "total_chunks": total_chunks,
-                "microphone_completed_chunks": microphone_chunks.filter(status=AudioChunk.Status.COMPLETE).count(),
-                "microphone_total_chunks": microphone_chunks.count(),
-                "system_completed_chunks": system_chunks.filter(status=AudioChunk.Status.COMPLETE).count(),
-                "system_total_chunks": system_chunks.count(),
+                "microphone_completed_chunks": sum(chunk.status == AudioChunk.Status.COMPLETE for chunk in microphone_chunks),
+                "microphone_total_chunks": len(microphone_chunks),
+                "system_completed_chunks": sum(chunk.status == AudioChunk.Status.COMPLETE for chunk in system_chunks),
+                "system_total_chunks": len(system_chunks),
                 "processed_audio_ms": processed_audio_ms,
                 "total_audio_ms": total_audio_ms,
                 "remaining_audio_ms": max(0, total_audio_ms - processed_audio_ms),
@@ -352,8 +346,8 @@ class CaptureSessionDetailSerializer(CaptureSessionSerializer):
         scope = Q(session_id__in=meeting_ids)
         if series:
             scope |= Q(series=series)
-        tasks = available_tasks(Task.objects.filter(scope).select_related("session", "series__project", "source_segment", "gitlab").prefetch_related("tags", "time_entries"))
-        return TaskSerializer(tasks, many=True).data
+        tasks = available_tasks(Task.objects.filter(scope).select_related("session", "series__project", "source_segment", "gitlab__connection").prefetch_related("tags", "time_entries", Prefetch("reminders", queryset=Reminder.objects.exclude(status=Reminder.Status.CANCELLED).order_by("-created_at"), to_attr="display_reminders")))
+        return TaskSerializer(tasks, many=True, context=self.context).data
 
     def get_series_session_ids(self, instance):
         series = meeting_series(instance)
@@ -366,10 +360,10 @@ class CaptureSessionDetailSerializer(CaptureSessionSerializer):
         if not series:
             return []
         notes = Note.objects.filter(Q(series=series) | Q(session__in=series_meetings(series))).distinct()
-        return NoteSerializer(notes, many=True).data
+        return NoteSerializer(notes.select_related("session", "series").prefetch_related("tags"), many=True, context=self.context).data
 
     def get_notes(self, instance):
-        return NoteSerializer(instance.notes.all(), many=True).data
+        return NoteSerializer(instance.notes.select_related("session", "series").prefetch_related("tags"), many=True, context=self.context).data
 
     def get_segments(self, instance):
         segments = list(instance.segments.select_related("speaker", "chunk", "session"))
@@ -431,6 +425,12 @@ class NoteSerializer(serializers.ModelSerializer):
         if instance.session_id:
             return instance.session_id
         if instance.series_id:
+            request = self.context.get("request")
+            if request is not None and request.method == "GET":
+                cache = self.context.setdefault("_note_series_meetings", {})
+                if instance.series_id not in cache:
+                    cache[instance.series_id] = series_meetings(instance.series).order_by("started_at", "pk").values_list("pk", flat=True).first()
+                return cache[instance.series_id]
             return series_meetings(instance.series).order_by("started_at", "pk").values_list("pk", flat=True).first()
         return None
 
@@ -546,6 +546,22 @@ class TaskSerializer(serializers.ModelSerializer):
     reminder_silenced_at = serializers.SerializerMethodField()
     reminder_next_at = serializers.SerializerMethodField()
 
+    def _read_metadata(self):
+        """Share local lookup rows within one GET response; never cache write validation/policies."""
+        request = self.context.get("request")
+        if request is None or request.method != "GET":
+            return None
+        if "_task_read_metadata" not in self.context:
+            from .services import gitlab
+            from .services.gitlab_repositories import DETACHED_KEY, repositories
+            settings = dict(AppSetting.objects.filter(
+                Q(key__startswith="task_gitlab_repository_") | Q(key__startswith="task_milestone_") |
+                Q(key__startswith="gitlab_publish_task_") | Q(key__startswith=gitlab.WRITE_SETTING) | Q(key=DETACHED_KEY)
+            ).values_list("key", "value"))
+            detached = settings.get(DETACHED_KEY)
+            self.context["_task_read_metadata"] = {"settings": settings, "detached": detached if isinstance(detached, list) else [], "repositories": set(repositories().values_list("pk", flat=True)), "labels": {}, "series_meetings": {}}
+        return self.context["_task_read_metadata"]
+
     def get_project(self, instance):
         if instance.series_id:
             return instance.series.project_id
@@ -554,6 +570,11 @@ class TaskSerializer(serializers.ModelSerializer):
     def get_series_meeting_id(self, instance):
         """Provide a local meeting anchor without assigning a global task to one occurrence."""
         if instance.series_id:
+            metadata = self._read_metadata()
+            if metadata is not None:
+                if instance.series_id not in metadata["series_meetings"]:
+                    metadata["series_meetings"][instance.series_id] = series_meetings(instance.series).order_by("started_at", "pk").values_list("pk", flat=True).first()
+                return metadata["series_meetings"][instance.series_id]
             return series_meetings(instance.series).order_by("started_at", "pk").values_list("pk", flat=True).first()
         return None
 
@@ -572,6 +593,12 @@ class TaskSerializer(serializers.ModelSerializer):
         return value
 
     def get_gitlab_repository_id(self, instance):
+        metadata = self._read_metadata()
+        if metadata is not None:
+            if hasattr(instance, "gitlab"):
+                return None if instance.gitlab.connection_id in metadata["detached"] else instance.gitlab.connection_id
+            identifier = metadata["settings"].get(f"task_gitlab_repository_{instance.pk}")
+            return identifier if identifier in metadata["repositories"] else None
         from .services.gitlab_repositories import destination_id
         return destination_id(instance)
 
@@ -594,7 +621,8 @@ class TaskSerializer(serializers.ModelSerializer):
         if hasattr(instance, "gitlab"):
             return None
         from .services.gitlab_sync import publish_key
-        reservation = AppSetting.objects.filter(key=publish_key(instance.pk)).values_list("value", flat=True).first()
+        metadata = self._read_metadata()
+        reservation = metadata["settings"].get(publish_key(instance.pk)) if metadata is not None else AppSetting.objects.filter(key=publish_key(instance.pk)).values_list("value", flat=True).first()
         return {"state": reservation.get("state", "uncertain")} if isinstance(reservation, dict) else None
 
     def get_gitlab(self, instance):
@@ -603,8 +631,19 @@ class TaskSerializer(serializers.ModelSerializer):
         except GitLabTask.DoesNotExist:
             return None
         from .services.gitlab_repositories import is_detached
-        detached = is_detached(link.connection)
-        from .services.gitlab import writes_enabled
+        metadata = self._read_metadata()
+        detached = link.connection_id in metadata["detached"] if metadata is not None else is_detached(link.connection)
+        from .services.gitlab import WRITE_SETTING, write_setting, writes_enabled
+        if metadata is not None:
+            policy = metadata["settings"].get(write_setting(link.connection))
+            write_allowed = (metadata["settings"].get(WRITE_SETTING) if policy is None else policy) is True
+            key = (link.connection_id, link.project_id, detached)
+            if key not in metadata["labels"]:
+                metadata["labels"][key] = list(Tag.objects.values_list("pk", flat=True)) if detached else list(GitLabLabel.objects.filter(connection=link.connection, project_id=link.project_id, available=True).values_list("tag_id", flat=True))
+            available_tags = metadata["labels"][key]
+        else:
+            write_allowed = writes_enabled(link.connection)
+            available_tags = list(Tag.objects.values_list("pk", flat=True)) if detached else list(GitLabLabel.objects.filter(connection=link.connection, project_id=link.project_id, available=True).values_list("tag_id", flat=True))
         planning = {**link.snapshot, **link.pending}
         milestone_id = planning.get("milestone_id")
         milestone = link.snapshot.get("milestone")
@@ -614,12 +653,10 @@ class TaskSerializer(serializers.ModelSerializer):
                 "repository_id": link.connection_id, "project_path": link.connection.project_path,
                 "assignees": planning.get("assignees", []),
                 "start_date": planning.get("start_date"), "milestone": milestone if milestone_id else None,
-                "read_only": not writes_enabled(link.connection), "detached": detached, "active": link.active or detached, "hidden": link.hidden, "pending": not detached and (bool(link.pending) or any(
+                "read_only": not write_allowed, "detached": detached, "active": link.active or detached, "hidden": link.hidden, "pending": not detached and (bool(link.pending) or any(
                     entry.sync_state != TaskTimeEntry.SyncState.SENT for entry in instance.time_entries.all())),
                 "conflicts": link.conflicts, "error": link.error,
-                "available_tag_ids": list(Tag.objects.values_list("pk", flat=True)) if detached else list(
-                    GitLabLabel.objects.filter(connection=link.connection, project_id=link.project_id,
-                                              available=True).values_list("tag_id", flat=True))}
+                "available_tag_ids": available_tags}
 
     def get_milestone(self, instance):
         """Expose local planning and linked milestone selections with one UI contract."""
@@ -631,7 +668,8 @@ class TaskSerializer(serializers.ModelSerializer):
                 return None
             title = milestone.get("title", f"#{identifier}") if milestone.get("id") == identifier else f"#{identifier}"
             return {"id": identifier, "title": title}
-        planning = AppSetting.objects.filter(key=f"task_milestone_{instance.pk}").values_list("value", flat=True).first()
+        metadata = self._read_metadata()
+        planning = metadata["settings"].get(f"task_milestone_{instance.pk}") if metadata is not None else AppSetting.objects.filter(key=f"task_milestone_{instance.pk}").values_list("value", flat=True).first()
         return {"id": planning["id"], "title": planning["title"]} if planning else None
 
     def validate(self, attrs):
@@ -767,7 +805,8 @@ class TaskSerializer(serializers.ModelSerializer):
         from .services.gitlab_repositories import is_detached
         # Explicit description saves upload images before the edit transaction so uncertain
         # upload receipts survive validation/network failures and prevent blind retries.
-        if hasattr(instance, "gitlab") and not is_detached(instance.gitlab.connection) and "/task-images/" in validated_data.get("description", ""):
+        # A validated marker-only operation cannot introduce or change attachments.
+        if not self.context.get("checklist_only") and hasattr(instance, "gitlab") and not is_detached(instance.gitlab.connection) and "/task-images/" in validated_data.get("description", ""):
             from .services import gitlab
             from .services.task_images import publish_description_images
             link = instance.gitlab
@@ -836,6 +875,8 @@ class TaskSerializer(serializers.ModelSerializer):
 
     @staticmethod
     def _latest_reminder(instance):
+        if hasattr(instance, "display_reminders"):
+            return instance.display_reminders[0] if instance.display_reminders else None
         return instance.reminders.exclude(status=Reminder.Status.CANCELLED).order_by("-created_at").first()
 
     def get_reminder_at(self, instance):

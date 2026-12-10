@@ -1,6 +1,7 @@
 const { app, BrowserWindow, Menu, Notification, Tray, desktopCapturer, dialog, ipcMain, nativeImage, session, powerSaveBlocker, safeStorage, shell } = require("electron");
 const { randomBytes, createHash } = require("crypto");
 const { spawn } = require("child_process");
+const os = require("os");
 const path = require("path");
 const { MeetingDetector } = require("./meeting-detector.cjs");
 const { setupOutlook, readOutlookJson } = require("./outlook.cjs");
@@ -22,6 +23,16 @@ let powerSaveBlockerId = null;
 const activeNotifications = new Set();
 const taskReminderNotices = new Map();
 let captureReminder = null;
+let captureStartNotice = null;
+
+/** Retire only the matching automatic-start prompt, including Action Center copies. */
+function dismissCaptureStart(requestId) {
+  if (!captureStartNotice || (requestId && captureStartNotice.requestId !== requestId)) return;
+  const { notification } = captureStartNotice;
+  captureStartNotice = null;
+  notification.close();
+  activeNotifications.delete(notification);
+}
 
 // Retire old prompts, including those already stored in Windows Action Center.
 function dismissCaptureReminder() {
@@ -226,6 +237,12 @@ function startBackend() {
     });
 
     backendProcesses.push(child);
+    if (command.args.includes("--worker") || command.args.includes("process_jobs")) {
+      child.once("spawn", () => {
+        try { os.setPriority(child.pid, os.constants.priority.PRIORITY_BELOW_NORMAL); }
+        catch (error) { console.warn("Unable to lower processing priority:", error.message); }
+      });
+    }
 
     child.stdout.on("data", (data) => {
       console.log(`[backend stdout] ${data.toString()}`);
@@ -367,7 +384,7 @@ app.whenReady().then(() => {
   });
 });
 
-ipcMain.handle("config:get", () => ({ apiBase, apiToken }));
+ipcMain.handle("config:get", () => ({ apiBase, apiToken, version: app.getVersion() }));
 ipcMain.handle("meeting:detection:set", (event, enabled) => {
   if (event.sender !== mainWindow?.webContents || typeof enabled !== "boolean") throw new Error("Pedido inválido.");
   return meetingDetector.setEnabled(enabled);
@@ -444,6 +461,11 @@ ipcMain.handle("notification:capture:dismiss", (event) => {
   dismissCaptureReminder();
   return true;
 });
+ipcMain.handle("notification:capture-start:dismiss", (event, requestId) => {
+  if (event.sender !== mainWindow?.webContents || typeof requestId !== "string") return false;
+  dismissCaptureStart(requestId);
+  return true;
+});
 /** Use authenticated loopback requests for native reminder actions while the window is minimized. */
 async function reminderRequest(id, action = "") {
   if (!Number.isSafeInteger(id) || id < 1) throw new Error("Lembrete inválido.");
@@ -460,6 +482,7 @@ ipcMain.handle("notification:show", async (event, payload) => {
   if (event.sender !== mainWindow?.webContents) return false;
   if (!Notification.isSupported()) return false;
   const isCaptureReminder = payload.target?.kind === "capture-reminder";
+  const isCaptureStart = payload.target?.kind === "capture-start" && typeof payload.target.request_id === "string";
   const reminderId = payload.target?.reminder_id;
   const isTaskReminder = payload.target?.kind === "task" && Number.isSafeInteger(reminderId);
   let recurring = false;
@@ -470,13 +493,16 @@ ipcMain.handle("notification:show", async (event, payload) => {
     recurring = reminder.repeat_interval_minutes > 0;
   }
   if (isCaptureReminder) dismissCaptureReminder();
+  if (isCaptureStart) dismissCaptureStart();
   const notification = new Notification({
     title: payload.title, body: payload.body,
     ...(isCaptureReminder ? {
       actions: [{ type: "button", text: "Sim" }, { type: "button", text: "Não" }],
-    } : recurring ? { actions: [{ type: "button", text: "Silenciar lembrete" }] } : {}),
+    } : isCaptureStart ? { actions: [{ type: "button", text: "Cancelar gravação" }] }
+      : recurring ? { actions: [{ type: "button", text: "Silenciar lembrete" }] } : {}),
   });
   if (isCaptureReminder) captureReminder = notification;
+  if (isCaptureStart) captureStartNotice = { notification, requestId: payload.target.request_id };
   // Retain each notification until Windows dismisses it or delivers its click.
   activeNotifications.add(notification);
   if (isTaskReminder) {
@@ -491,6 +517,13 @@ ipcMain.handle("notification:show", async (event, payload) => {
   };
   notification.on("close", release);
   notification.on("failed", release);
+  if (isCaptureStart) notification.on("action", (details) => {
+    if (details.actionIndex !== 0 || captureStartNotice?.notification !== notification) return;
+    dismissCaptureStart(payload.target.request_id);
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("notification:action", {
+      ...payload.target, action: "cancel",
+    });
+  });
   if (isCaptureReminder) notification.on("action", (details) => {
     // Only the latest prompt can affect the current recording.
     if (captureReminder !== notification || ![0, 1].includes(details.actionIndex)) return;

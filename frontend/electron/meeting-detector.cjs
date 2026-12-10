@@ -10,11 +10,21 @@ class MeetingDetector {
     this.enabled = false;
     this.state = { calls: [], error: "" };
     this.samples = new Map();
+    this.unknown = new Set();
   }
 
   publish(error = "") {
-    this.state = { calls: [...this.samples.values()].filter((item) => item.active).map(({ id, name }) => ({ id, name })), error };
+    this.state = { calls: [...this.samples.values()].filter((item) => item.active).map(({ id, name, confirmed }) => ({ id, name, confirmed: confirmed !== false && !this.unknown.has(id) })), error };
     this.onState(this.state);
+  }
+
+  invalidateObservation() {
+    // Unknown/error gaps break consecutive presence/absence evidence.
+    for (const item of this.samples.values()) {
+      item.hits = 0;
+      item.absentSince = null;
+      item.confirmed = false;
+    }
   }
 
   setEnabled(enabled) {
@@ -27,6 +37,7 @@ class MeetingDetector {
       this.child = null;
       child?.kill();
       this.samples.clear();
+      this.unknown.clear();
       this.publish();
     } else if (!this.child && !this.retry) this.start();
     return this.state;
@@ -57,31 +68,40 @@ class MeetingDetector {
         if (sample.error) {
           // Retry transient failures silently, preserving the last confirmed calls.
           consecutiveQueryErrors += 1;
-          if (consecutiveQueryErrors >= 3) this.publish("Não foi possível consultar as chamadas Teams/Webex. A deteção voltará a tentar.");
+          this.invalidateObservation();
+          this.publish(consecutiveQueryErrors >= 3 ? "Não foi possível consultar as chamadas Teams/Webex. A deteção voltará a tentar." : "");
           return;
         }
         consecutiveQueryErrors = 0;
+        this.unknown = new Set(sample.unknown || []);
         const calls = sample.calls.filter((call) => ["teams", "webex"].includes(call.id));
         const present = new Set(calls.map((call) => call.id));
         for (const call of calls) {
           const item = this.samples.get(call.id) || { ...call, hits: 0, misses: 0, active: false };
-          item.hits += 1; item.misses = 0;
+          item.hits += 1; item.absentSince = null; item.confirmed = true;
           if (item.hits >= 2) item.active = true;
           this.samples.set(call.id, item);
         }
         for (const [id, item] of this.samples) {
           if (present.has(id)) continue;
-          item.hits = 0; item.misses += 1;
-          if (item.misses >= 3) this.samples.delete(id);
+          item.hits = 0; item.confirmed = false;
+          // Hidden/shared-screen controls are unknown, never evidence of an ended call.
+          if (this.unknown.has(id)) { item.absentSince = null; continue; }
+          item.absentSince ??= Date.now();
+          if (Date.now() - item.absentSince >= 30_000) this.samples.delete(id);
         }
         this.publish();
       } catch (error) {
         console.error("[meeting detector]", error.message);
+        this.invalidateObservation();
         this.publish("Resposta inválida da deteção de reuniões.");
       }
     });
     child.stderr.on("data", () => {
-      if (this.child === child) this.publish("Não foi possível executar a deteção de reuniões.");
+      if (this.child === child) {
+        this.invalidateObservation();
+        this.publish("Não foi possível executar a deteção de reuniões.");
+      }
     });
     const finish = () => {
       if (this.child !== child) return;
@@ -89,13 +109,15 @@ class MeetingDetector {
       lines.close();
       clearInterval(this.watchdog);
       if (!this.enabled) return;
+      this.invalidateObservation();
       this.publish("Deteção de reuniões indisponível. A reiniciar…");
       this.retry = setTimeout(() => { this.retry = null; if (this.enabled) this.start(); }, 10_000);
     };
     child.on("error", finish);
     child.on("exit", finish);
     this.watchdog = setInterval(() => {
-      if (Date.now() - lastSample > 20_000) child.kill();
+      // Allow the 15-second polling interval plus slow UI Automation providers.
+      if (Date.now() - lastSample > 60_000) child.kill();
     }, 5000);
   }
 }

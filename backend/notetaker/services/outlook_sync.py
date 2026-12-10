@@ -249,6 +249,34 @@ def sync_events(data):
     return config
 
 
+def automatic_meeting_candidates(platform):
+    """Resolve cached invitations by platform/time; leave overlapping candidates for user choice."""
+    if platform not in {"teams", "webex"}:
+        raise ValidationError("Plataforma de reunião inválida.")
+    config = configuration()
+    if not config.get("enabled") or not config.get("account_id"):
+        return []
+    require_schema()
+    now = timezone.now()
+    events = OutlookEvent.objects.select_related("series", "session").filter(
+        account_id=config["account_id"], cancelled=False, all_day=False,
+        starts_at__lte=now + timedelta(minutes=10), ends_at__gt=now,
+    ).filter(Q(session__isnull=True) | Q(session__status=CaptureSession.Status.SCHEDULED)).order_by("starts_at", "pk")
+    candidates = []
+    for event in events:
+        if not event_available(event):
+            continue
+        details = event.details or {}
+        host = (urlsplit(details.get("join_url", "")).hostname or "").lower()
+        domains = ("teams.microsoft.com", "teams.live.com", "teams.microsoft.us", "teams.cloud.microsoft") if platform == "teams" else ("webex.com",)
+        matches_link = any(host == domain or host.endswith("." + domain) for domain in domains)
+        # Some invitations expose only a provider name in their room/location.
+        matches_location = not host and re.search(r"\bteams\b" if platform == "teams" else r"\bwebex\b", details.get("location", ""), re.IGNORECASE)
+        if matches_link or matches_location:
+            candidates.append(event)
+    return candidates
+
+
 @transaction.atomic
 def prepare_meeting(event_id):
     """Serialize preparation so repeated clicks reuse one meeting and its notes."""

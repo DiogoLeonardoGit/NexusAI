@@ -25,6 +25,19 @@ import { moveTaskLabels } from "./taskLabels";
 import { startActiveListening, startCapture } from "./capture";
 
 
+/** Read the packaged application's version, including build-time metadata overrides. */
+function AppVersion() {
+  const [version, setVersion] = useState("");
+  useEffect(() => {
+    if (!window.notetaker?.config) return;
+    let active = true;
+    window.notetaker.config().then((config) => { if (active && typeof config.version === "string") setVersion(config.version); })
+      .catch(() => { console.warn("Não foi possível consultar a versão da aplicação."); });
+    return () => { active = false; };
+  }, []);
+  return version ? <small className="sidebar-version">Versão {version}</small> : null;
+}
+
 const VIEWS = ["Hoje", "Tarefas", "Projetos", "Reuniões", "Notas", "Pesquisa", "Definições", "Logs"];
 const REMINDER_OPTIONS = [[0, "Na hora"], [5, "5 minutos antes"], [15, "15 minutos antes"], [30, "30 minutos antes"], [60, "1 hora antes"], [1440, "1 dia antes"], [2880, "2 dias antes"], [4320, "3 dias antes"], [7200, "5 dias antes"], [10080, "1 semana antes"]];
 const REPEAT_OPTIONS = [[5, "5 minutos"], [10, "10 minutos"], [15, "15 minutos"], [30, "30 minutos"], [60, "1 hora"], [120, "2 horas"], [240, "4 horas"], [1440, "1 dia"], [10080, "1 semana"]];
@@ -187,7 +200,7 @@ function ReferenceInfo({ children, label = "Referências" }) {
   </span>;
 }
 
-function Projects({ projects, tags, sessions, tasks, notes, summaries, refresh, onError, onOpen, onProjectSaved, onTagSaved, taskProps, target }) {
+function Projects({ projects, tags, sessions, tasks, notes, summaries, refresh, onError, onOpen, onProjectSaved, onTagSaved, onTagDeleted, taskProps, target }) {
   const [selected, setSelected] = useState(target?.id ?? null), [name, setName] = useState(""), [description, setDescription] = useState(""), [tagName, setTagName] = useState("");
   const [editingProject, setEditingProject] = useState(null), [editingTag, setEditingTag] = useState(null);
   const [busy, setBusy] = useState(""), [formError, setFormError] = useState({}), [success, setSuccess] = useState("");
@@ -203,7 +216,7 @@ function Projects({ projects, tags, sessions, tasks, notes, summaries, refresh, 
       const item = await api(`/${kind}/${id ? `${id}/` : ""}`, { method: id ? "PATCH" : "POST", body: JSON.stringify(body) });
       if (kind === "projects") onProjectSaved(item); else onTagSaved(item);
       setSuccess(id ? "Alterações guardadas." : kind === "projects" ? "Projeto criado." : "Etiqueta criada.");
-      await refresh();
+      refresh([kind]).catch((error) => onError(error.message));
       return item;
     } catch (error) { setFormError({ [kind]: error.message }); return null; }
     finally { setBusy(""); }
@@ -230,7 +243,9 @@ function Projects({ projects, tags, sessions, tasks, notes, summaries, refresh, 
     try {
       await api(`/tags/${tag.id}/`, { method: "DELETE" });
       if (editingTag?.id === tag.id) setEditingTag(null);
-      setSuccess("Etiqueta eliminada."); await refresh();
+      onTagDeleted?.(tag.id);
+      setSuccess("Etiqueta eliminada.");
+      refresh(["tags", "task-sections", "tasks", "sessions", "notes"]).catch((error) => onError(error.message));
     } catch (error) { setFormError({ tags: error.message }); }
     finally { setBusy(""); }
   };
@@ -298,13 +313,13 @@ function clampTaskDetailWidth(width) {
 }
 
 // Measure rendered lines so wrapping also counts towards the ten-line preview.
-function TaskDescription({ text, taskId }) {
+function TaskDescription({ text, taskId, onChecklistChange, checklistDisabled = false, saving = false }) {
   const paragraph = useRef(null);
   const id = useId();
   const [expanded, setExpanded] = useState(false), [overflows, setOverflows] = useState(false);
   useLayoutEffect(() => {
     setExpanded(false);
-  }, [text]);
+  }, [taskId, taskId ? null : text]);
   useLayoutEffect(() => {
     const node = paragraph.current;
     const measure = () => {
@@ -320,9 +335,10 @@ function TaskDescription({ text, taskId }) {
   }, [text]);
   return <div className="task-description-preview">
     <div ref={paragraph} id={id} className={`task-description ${expanded ? "" : "is-clamped"}`}><div className="task-description-content">
-      {taskId ? <GitLabCommentBody taskId={taskId} text={text} className="gitlab-description-body"/> : <MarkdownBody text={text}/>}
+      {taskId ? <GitLabCommentBody taskId={taskId} text={text} className="gitlab-description-body" onChecklistChange={onChecklistChange} checklistDisabled={checklistDisabled}/> : <MarkdownBody text={text} onChecklistChange={onChecklistChange} checklistDisabled={checklistDisabled}/>}
     </div></div>
     {overflows && <ActionButton type="button" className="text-button" aria-expanded={expanded} aria-controls={id} onClick={() => setExpanded((value) => !value)}>{expanded ? "Ver menos" : "Ver mais"}</ActionButton>}
+    {saving && <small className="checklist-save-status" role="status">A guardar checklist…</small>}
   </div>;
 }
 
@@ -510,11 +526,22 @@ function TodayDashboard({ projects, tags, sessions, gitlabStatus, onOpen, onShow
       setMemberState({ scope: memberScope, items: [], loading: false, error: selected.length ? "Liga a sincronização para consultar todos os membros. Os responsáveis das tarefas guardadas continuam disponíveis." : "" }); return;
     }
     setMemberState({ scope: memberScope, items: [], loading: true, error: "" });
-    Promise.allSettled(selected.map(async (item) => {
-      const people = await api(`/gitlab/members/?repository_id=${item.id}`, { signal: controller.signal });
-      if (!Array.isArray(people)) throw new Error(`Não foi possível consultar os membros de ${item.name}.`);
-      return people;
-    })).then((results) => {
+    // Bound network catalogue reads so they cannot occupy every local server worker.
+    const loadMembers = async () => {
+      const results = new Array(selected.length); let next = 0;
+      await Promise.all(Array.from({ length: Math.min(2, selected.length) }, async () => {
+        while (!controller.signal.aborted && next < selected.length) {
+          const index = next++, item = selected[index];
+          try {
+            const people = await api(`/gitlab/members/?repository_id=${item.id}`, { signal: controller.signal });
+            if (!Array.isArray(people)) throw new Error(`Não foi possível consultar os membros de ${item.name}.`);
+            results[index] = { status: "fulfilled", value: people };
+          } catch (reason) { results[index] = { status: "rejected", reason }; }
+        }
+      }));
+      return results;
+    };
+    loadMembers().then((results) => {
       if (controller.signal.aborted) return;
       const people = new Map(), errors = [];
       results.forEach((result) => {
@@ -558,7 +585,7 @@ function TodayDashboard({ projects, tags, sessions, gitlabStatus, onOpen, onShow
   </>;
 }
 
-export function TaskList({ tasks, sections = [], showSections, refresh, onError, today, projects = [], tags = [], onOpenSource, targetId, targetKey, defaultSession = null, meetingContext = null, globalCreate = false, sessions = [], gitlabStatus, createOpen, onCreateOpenChange, initialFilter = "todo", compactCreate = false, settingsFilters = null, activeFilterCount = 0, onShowTasks }) {
+export function TaskList({ tasks, sections = [], showSections, refresh, onError, today, projects = [], tags = [], onOpenSource, targetId, targetKey, defaultSession = null, meetingContext = null, globalCreate = false, sessions = [], gitlabStatus, createOpen, onCreateOpenChange, initialFilter = "todo", compactCreate = false, settingsFilters = null, activeFilterCount = 0, onShowTasks, onTaskSaved }) {
   const repositoryOptions = gitlabStatus?.repositories || [];
   const selectedRepositories = gitlabStatus?.selected_repository_ids ?? null;
   const selectedSource = selectedRepositories?.length === 1 ? selectedRepositories[0] === LOCAL_SOURCE_ID
@@ -657,14 +684,35 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
   const [dueAt, setDueAt] = useState(""), [minutesBefore, setMinutesBefore] = useState(15), [busy, setBusy] = useState(null);
   const [selecting, setSelecting] = useState(false), [selectedIds, setSelectedIds] = useState([]), [bulkLabels, setBulkLabels] = useState([]);
   const [actionResult, setActionResult] = useState("");
+  const checklistPending = useRef(false);
   const [timeDuration, setTimeDuration] = useState("");
   const [estimateDuration, setEstimateDuration] = useState("");
   const run = async (key, operation) => {
     if (busy) return false;
     setBusy(key);
-    try { await operation(); await refresh(); return true; }
+    try { await operation(); await refresh(["tasks"]); return true; }
     catch (error) { onError(error.message); return false; }
     finally { setBusy(null); }
+  };
+  // Change only the selected marker; preserve attachments, formatting and the task's own status.
+  const toggleChecklistItem = async (task, offset, checked) => {
+    if (busy || checklistPending.current || editingTask || descriptionUploading) return;
+    const source = task.description || "";
+    if (!Number.isInteger(offset) || source[offset - 1] !== "[" || source[offset + 1] !== "]" || !/[ xX]/.test(source[offset] || "")) return;
+    checklistPending.current = true;
+    setBusy(`checklist-${task.id}`);
+    try {
+      const saved = await api(`/tasks/${task.id}/checklist/`, { method: "POST", body: JSON.stringify({ description: source, offset, checked }) });
+      // Publish acknowledged state before reconciliation, never before the save succeeds.
+      if (onTaskSaved) {
+        onTaskSaved(saved);
+        Promise.resolve(refresh(["tasks"])).catch((error) => onError(error.message));
+      } else await refresh(["tasks"]);
+    } catch (error) {
+      onError(error.message);
+      // A stale-source conflict needs a fresh description before the next manual click.
+      if (error.status === 409) Promise.resolve(refresh(["tasks"])).catch((failure) => onError(failure.message));
+    } finally { checklistPending.current = false; setBusy(null); }
   };
   const createTask = async (event) => {
     event.preventDefault();
@@ -678,6 +726,7 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
   };
   // Persist changes only for one selected origin; shared groups keep temporary display state.
   const updateView = (section, changes) => {
+    if (section.navigationTarget) return;
     if (!selectedSource || section.members || section.repositoryId !== selectedOriginId) {
       setViewOverrides((current) => ({ ...current, [section.id]: { ...current[section.id], ...changes } })); return;
     }
@@ -801,6 +850,8 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
     return (preferences.forRepository(task.gitlab_repository_id).filters || DEFAULT_FILTERS).find((item) => item.id === filter) || { repositoryId: selectedOriginId };
   };
   const baseVisible = tasks.filter((task) => {
+    // Source navigation must reveal its one target without rewriting saved preferences.
+    if (task.id === targetId) return true;
     if ((preferences.forRepository(task.gitlab_repository_id).excludedTags || []).some((id) => task.tags?.includes(id))) return false;
     if (quickFilterFor(task).status === "done" && task.status !== "done") return false;
     if (ownerFilter === "self" && task.owner !== "self") return false;
@@ -814,8 +865,8 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
     return matchesView(task, { ...quickFilterFor(task), status: "all" });
   }).sort((left, right) => compareTasks(left, right, taskOrder));
   const visible = showSections && !today
-    ? baseVisible.filter((task) => orderedSections.some((view) => matchesView(task, view, views)))
-    : baseVisible.filter((task) => matchesView(task, quickFilterFor(task)));
+    ? baseVisible.filter((task) => task.id === targetId || orderedSections.some((view) => matchesView(task, view, views)))
+    : baseVisible.filter((task) => task.id === targetId || matchesView(task, quickFilterFor(task)));
   // IDs are unique even when a task appears in several label views. Hidden
   // selections never participate after a filter change or a background refresh.
   const selectedTasks = visible.filter((task) => selectedIds.includes(task.id));
@@ -911,15 +962,21 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
   // A source click scrolls once after the target is visible; polling must not pull the user back.
   useEffect(() => { scrolledTarget.current = null; }, [targetId, targetKey]);
   useEffect(() => {
-    if (!targetId || filter !== "all" || taskSearch || ownerFilter !== "all" || scrolledTarget.current) return;
+    if (!targetId || !targetTaskAvailable || preferences.loading || filter !== "all" || taskSearch || ownerFilter !== "all" || scrolledTarget.current) return;
+    let settledFrame;
+    // Saved columns and description sizing can move the card after the first render.
+    // Wait for that layout, then jump to its title rather than centering a tall task.
     const frame = requestAnimationFrame(() => {
-      const card = document.querySelector(`[data-task-id="${targetId}"]`);
-      if (!card) return;
-      card.scrollIntoView({ behavior: "smooth", block: "center" });
-      scrolledTarget.current = { id: targetId, key: targetKey };
+      settledFrame = requestAnimationFrame(() => {
+        const card = [...document.querySelectorAll(`.content [data-task-id="${targetId}"]`)]
+          .find((item) => item.getClientRects().length > 0);
+        if (!card) return;
+        card.scrollIntoView({ behavior: "instant", block: "start", inline: "nearest" });
+        scrolledTarget.current = { id: targetId, key: targetKey };
+      });
     });
-    return () => cancelAnimationFrame(frame);
-  }, [targetId, targetKey, tasks, filter, taskSearch, ownerFilter]);
+    return () => { cancelAnimationFrame(frame); cancelAnimationFrame(settledFrame); };
+  }, [targetId, targetKey, targetTaskAvailable, preferences.loading, layout, tasks, filter, taskSearch, ownerFilter]);
   const renderTask = (task, column = null, boardDetail = false) => {
         const overdue = task.status !== "done" && task.due_at && new Date(task.due_at).getTime() < Date.now();
         const reminderFired = task.status !== "done" && task.reminder_status === "notified" && !task.reminder_silenced_at;
@@ -972,7 +1029,7 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
               title={publishDisabledReason(task) || "Enviar ticket para o GitLab"} disabled={Boolean(busy) || Boolean(publishDisabledReason(task))}
               onClick={() => publishLocalTask(task)}>{busy === `publish-${task.id}` ? <Spinner/> : <LocalToGitLabIcon/>}</ActionButton>} {isEditing ? <><ActionButton className="text-button" onClick={saveTask} disabled={!editingTask.title.trim() || Boolean(busy) || descriptionUploading}>{busy === `edit-${task.id}` && <Spinner/>}Concluir</ActionButton><ActionButton className="text-button secondary-text" disabled={Boolean(busy) || descriptionUploading} onClick={() => setEditingTask(null)}>Cancelar</ActionButton></> : <><ActionButton className="text-button" disabled={Boolean(busy)} onClick={() => beginTaskEdit(task)}>Editar</ActionButton><ActionButton className="text-button danger" onClick={() => deleteTask(task)} disabled={busy === `delete-${task.id}`}>{busy === `delete-${task.id}` && <Spinner/>}{task.gitlab ? "Ocultar nesta app" : "Eliminar"}</ActionButton></>}</div>
           </div>
-          {isEditing ? <MarkdownEditor taskId={task.id} onError={onError} onUploadingChange={setDescriptionUploading} textareaClassName="task-description-input" aria-label="Descrição da tarefa" disabled={Boolean(busy)} value={editingTask.description} onChange={(event) => setEditingTask((current) => ({ ...current, description: event.target.value }))} placeholder="Descrição (opcional)"/> : task.description && <TaskDescription text={task.description} taskId={task.id}/>}
+          {isEditing ? <MarkdownEditor taskId={task.id} onError={onError} onUploadingChange={setDescriptionUploading} textareaClassName="task-description-input" aria-label="Descrição da tarefa" disabled={Boolean(busy)} value={editingTask.description} onChange={(event) => setEditingTask((current) => ({ ...current, description: event.target.value }))} placeholder="Descrição (opcional)"/> : task.description && <TaskDescription text={task.description} taskId={task.id} onChecklistChange={(offset, checked) => toggleChecklistItem(task, offset, checked)} checklistDisabled={Boolean(busy) || Boolean(editingTask) || descriptionUploading || Boolean(task.gitlab && (!task.gitlab.active || task.gitlab.hidden))} saving={busy === `checklist-${task.id}`}/>}
 
           
           {task.gitlab?.project_path && <small className="task-repository-origin">{task.gitlab.project_path} · #{task.gitlab.issue_iid}</small>}
@@ -1040,7 +1097,13 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
         </div>
       </article>;
   };
-  const groups = orderedSections;
+  // Keep the normal column when possible; an unmatched target gets a temporary,
+  // non-configurable section instead of disappearing from the list or board.
+  const selectedTarget = baseVisible.find((task) => task.id === targetId);
+  const needsTargetSection = selectedTarget && !orderedSections.some((section) => matchesView(selectedTarget, section, views));
+  const groups = needsTargetSection
+    ? [{ id: "navigation-target", name: "Tarefa selecionada", navigationTarget: true, collapsed: false }, ...orderedSections]
+    : orderedSections;
   // Keep bulk actions available while task checkboxes are used outside the panel.
   const taskSelectionControl = !today && <details className={`task-bulk-popup ${selecting ? "is-selecting" : ""}`} open={selecting}
     onKeyDown={(event) => { if (event.key === "Escape") { event.stopPropagation(); endSelection(); } }}>
@@ -1128,18 +1191,19 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
     </aside>, document.body)}
     {today ? <TodayTaskOverview tasks={visible} tags={tags} onOpen={onOpenSource} onShowTasks={onShowTasks}/> : showSections ? <div ref={boardSizer}><div ref={board} onScroll={(event) => { if (scrollbar.current) scrollbar.current.scrollLeft = event.currentTarget.scrollLeft; }} className={`task-sections ${layout === "board" ? "task-board" : ""}`}>{groups.map((section) => {
       const key = section.id ?? "unassigned";
-      const sectionTasks = baseVisible.filter((task) => matchesView(task, section, views));
+      const sectionTasks = section.navigationTarget ? baseVisible.filter((task) => task.id === targetId)
+        : baseVisible.filter((task) => matchesView(task, section, views));
       return <section className={`task-section ${dropTarget === key ? "drop-target" : ""}`} key={key} style={layout === "board" ? { width: section.width || 360, flexBasis: section.width || 360 } : undefined}
         onDragOver={(event) => {
-          if (busy || (draggedTask.current === null && draggedSection.current === null)) return;
+          if (section.navigationTarget || busy || (draggedTask.current === null && draggedSection.current === null)) return;
           
           event.preventDefault(); event.dataTransfer.dropEffect = "move"; setDropTarget(key);
         }}
         onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setDropTarget((current) => current === key ? null : current); }}
-        onDrop={(event) => draggedSection.current !== null ? reorderSections(event, section) : moveTask(event, section)}>
+        onDrop={(event) => { if (section.navigationTarget) { event.preventDefault(); return; } draggedSection.current !== null ? reorderSections(event, section) : moveTask(event, section); }}>
         <ActionButton type="button" className="task-section-heading" aria-expanded={!section.collapsed} aria-controls={`task-section-${key}`} disabled={Boolean(busy)}
-          draggable={Boolean(selectedSource) && !section.members && section.repositoryId === selectedOriginId && !busy && !preferences.saving}
-          title="Arrastar para reorganizar esta vista"
+          draggable={!section.navigationTarget && Boolean(selectedSource) && !section.members && section.repositoryId === selectedOriginId && !busy && !preferences.saving}
+          title={section.navigationTarget ? "Tarefa aberta a partir de uma ligação" : "Arrastar para reorganizar esta vista"}
           onDragStart={(event) => {
             if (busy) { event.preventDefault(); return; }
             event.stopPropagation(); draggedTask.current = null; draggedSection.current = section.id;
@@ -1149,7 +1213,7 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
           onDragEnd={() => { draggedSection.current = null; setDropTarget(null); }}
           onClick={() => toggleSection(section)}><span aria-hidden="true">{section.collapsed ? "▸" : "▾"}</span><strong>{section.name}</strong><span className="task-section-count">{sectionTasks.length}</span></ActionButton>
         <div id={`task-section-${key}`} className="card-list task-section-body" hidden={section.collapsed && !sectionTasks.some((task) => task.id === targetId)}>{sectionTasks.length ? sectionTasks.map((task) => renderTask(task, section)) : <div className="empty">Sem tarefas nesta vista. Arrasta uma tarefa para aqui.</div>}</div>
-        {layout === "board" && <div className="column-resizer" role="separator" aria-label={`Largura de ${section.name}`} aria-orientation="vertical" tabIndex={0}
+        {layout === "board" && !section.navigationTarget && <div className="column-resizer" role="separator" aria-label={`Largura de ${section.name}`} aria-orientation="vertical" tabIndex={0}
           onPointerDown={(event) => { if (preferences.saving || event.button !== 0) return; event.currentTarget.setPointerCapture(event.pointerId); event.currentTarget.dataset.start = event.clientX; event.currentTarget.dataset.width = section.width || 360; }}
           onPointerMove={(event) => { if (!event.currentTarget.hasPointerCapture(event.pointerId)) return; const width = Math.round(Math.max(240, Math.min(900, Number(event.currentTarget.dataset.width) + event.clientX - Number(event.currentTarget.dataset.start)))); const node = event.currentTarget.parentElement; node.style.width = `${width}px`; node.style.flexBasis = `${width}px`; }}
           onPointerUp={(event) => { if (!event.currentTarget.hasPointerCapture(event.pointerId)) return; event.currentTarget.releasePointerCapture(event.pointerId); const width = Math.round(event.currentTarget.parentElement.getBoundingClientRect().width); updateView(section, { width }); }}
@@ -1212,8 +1276,9 @@ function ProcessingBadge({ processing, onRetry, onCancel, retrying = false, canc
   return <span className={`status-badge ${processing.state}`}>{active && <Spinner/>}{processing.message}{transcribing && counters && ` · ${counters}`}{progress}{elapsed && ` · ${elapsed}`}{active && onCancel && <ActionButton onClick={onCancel} disabled={cancelling}>{cancelling && <Spinner/>}Cancelar</ActionButton>}{processing.retryable && onRetry && <ActionButton onClick={onRetry} disabled={retrying}>{retrying && <Spinner/>}Repetir</ActionButton>}</span>;
 }
 
-function Meetings({ sessions, refresh, onError, target, onNotice, projects, tags, tasks, taskProps, onOpenProject, onStartMeeting, captureBusy, recording, filters, onDetailChange, onStopMeeting }) {
+function Meetings({ sessions, refresh, onError, target, onNotice, projects, tags, tasks, taskProps, onOpenProject, onStartMeeting, captureBusy, recording, filters, onDetailChange, onStopMeeting, onNoteSaved, onNoteDeleted, onMeetingDeleted }) {
   const [selected, setSelected] = useState(null);
+  const detailVersion = useRef(0), detailRequest = useRef(null);
   useEffect(() => { onDetailChange(Boolean(selected)); return () => onDetailChange(false); }, [Boolean(selected), onDetailChange]);
   const [title, setTitle] = useState("");
   const [editingTitle, setEditingTitle] = useState(false);
@@ -1228,11 +1293,34 @@ function Meetings({ sessions, refresh, onError, target, onNotice, projects, tags
   useEffect(() => { setTaskScope("series"); setMeetingTaskCreateOpen(false); setNewSpeaker(""); }, [selected?.id]);
   useEffect(() => { if (!selected?.series && taskScope === "global") setTaskScope("series"); }, [selected?.series, taskScope]);
   const open = async (id) => {
-    try { const meeting = await api(`/sessions/${id}/`); setSelected(meeting); setTitle(meeting.title); setEditingTitle(false); setEditingSpeaker(null); }
+    const version = ++detailVersion.current, request = { id, version };
+    detailRequest.current = request;
+    try { const meeting = await api(`/sessions/${id}/`); if (version !== detailVersion.current) return; setSelected(meeting); setTitle(meeting.title); setEditingTitle(false); setEditingSpeaker(null); }
     catch (error) {
+      if (version !== detailVersion.current) return;
       if (error.status === 404) { setSelected(null); await refresh(); }
       else onError(error.message);
     }
+    finally { if (detailRequest.current === request) detailRequest.current = null; }
+  };
+  const savedMeetingNote = (note) => {
+    detailVersion.current += 1;
+    setSelected((meeting) => {
+      if (!meeting) return meeting;
+      const update = (items, belongs) => belongs ? [note, ...(items || []).filter((item) => item.id !== note.id)] : (items || []).filter((item) => item.id !== note.id);
+      return { ...meeting, notes: update(meeting.notes, !note.series && note.session === meeting.id), series_notes: update(meeting.series_notes, (meeting.series && note.series === meeting.series) || (!note.series && (note.session === meeting.id || meeting.series_session_ids?.includes(note.session)))) };
+    });
+    onNoteSaved?.(note);
+  };
+  const savedMeetingTask = (task) => {
+    detailVersion.current += 1;
+    setSelected((meeting) => meeting && ({ ...meeting, related_tasks: (meeting.related_tasks || tasks).map((item) => item.id === task.id ? task : item) }));
+    taskProps.onTaskSaved?.(task);
+  };
+  const deletedMeetingNote = (id) => {
+    detailVersion.current += 1;
+    setSelected((meeting) => meeting && ({ ...meeting, notes: meeting.notes.filter((note) => note.id !== id), series_notes: meeting.series_notes.filter((note) => note.id !== id) }));
+    onNoteDeleted?.(id);
   };
   useEffect(() => {
     if (target?.outlookEventId) setSelected(null);
@@ -1254,20 +1342,28 @@ function Meetings({ sessions, refresh, onError, target, onNotice, projects, tags
   useEffect(() => {
     if (!selected?.id) return undefined;
     const controller = new AbortController();
+    let loading = false;
     const timer = setInterval(() => {
+      if (loading || detailRequest.current) return;
+      loading = true;
+      const version = detailVersion.current;
       api(`/sessions/${selected.id}/`, { signal: controller.signal }).then((meeting) => {
-        if (!controller.signal.aborted) setSelected(meeting);
+        if (!controller.signal.aborted && version === detailVersion.current) setSelected(meeting);
       }).catch((error) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || version !== detailVersion.current) return;
         if (error.status === 404) { setSelected(null); refresh(); }
         else onError(error.message);
-      });
+      }).finally(() => { loading = false; });
     }, 5000);
     return () => { controller.abort(); clearInterval(timer); };
   }, [selected?.id, onError, refresh]);
   const run = async (key, operation) => {
     setBusy(key);
-    try { await operation(); if (selected) await open(selected.id); await refresh(); }
+    try {
+      await operation();
+      if (selected) await open(selected.id);
+      refresh(["sessions", "speakers"]).catch((error) => onError(error.message));
+    }
     catch (error) { onError(error.message); }
     finally { setBusy(""); }
   };
@@ -1326,9 +1422,11 @@ function Meetings({ sessions, refresh, onError, target, onNotice, projects, tags
     setBusy("delete");
     try {
       await api(`/sessions/${selected.id}/`, { method: "DELETE" });
+      detailVersion.current += 1;
+      onMeetingDeleted?.(selected.id);
       setSelected(null);
-      await refresh();
       onNotice?.("Reunião eliminada.");
+      Promise.resolve(refresh(["sessions", "tasks", "notes", "summaries", "speakers"])).catch((error) => onError(error.message));
     } catch (error) { onError(error.message); }
     finally { setBusy(""); }
   };
@@ -1380,7 +1478,7 @@ function Meetings({ sessions, refresh, onError, target, onNotice, projects, tags
 </Popup>}</div></div>
     <nav className="section-tabs" aria-label="Conteúdo da reunião">{["Resumo", "Transcrição", "Notas", "Tarefas", "Organização"].map((panel) => <ActionButton type="button" key={panel} className={meetingPanel === panel ? "active" : ""} aria-pressed={meetingPanel === panel} onClick={() => setMeetingPanel(panel)}>{panel}</ActionButton>)}</nav>
 
-    <section className="meeting-panel" hidden={meetingPanel !== "Organização"}><article className="card"><h3>Projeto e etiquetas</h3><MeetingSeriesPicker meeting={selected} disabled={Boolean(busy)} onError={onError} onSaved={async () => { await open(selected.id); await refresh(); }}/>{selected.series && <p>As alterações de organização aplicam-se a todas as reuniões desta série, incluindo as próximas.</p>}<OrganizationFields item={selected} showTags projects={projects} tags={tags} onSave={(changes) => run("organization", () => api(`/sessions/${selected.id}/`, { method: "PATCH", body: JSON.stringify(changes) }))}/></article>
+    <section className="meeting-panel" hidden={meetingPanel !== "Organização"}><article className="card"><h3>Projeto e etiquetas</h3><MeetingSeriesPicker meeting={selected} disabled={Boolean(busy)} onError={onError} onSaved={async () => { await open(selected.id); refresh(["sessions", "notes", "tasks"]).catch((error) => onError(error.message)); }}/>{selected.series && <p>As alterações de organização aplicam-se a todas as reuniões desta série, incluindo as próximas.</p>}<OrganizationFields item={selected} showTags projects={projects} tags={tags} onSave={(changes) => run("organization", () => api(`/sessions/${selected.id}/`, { method: "PATCH", body: JSON.stringify(changes) }))}/></article>
     </section><section className="meeting-panel" hidden={meetingPanel !== "Resumo"}>
     {selected.status !== "scheduled" && selected.summaries.length === 0 && <article className="card summary pending-summary">{!["failed", "cancelled"].includes(selected.processing.state) && <Spinner/>}<p>{selected.processing.state === "failed" ? "Não foi possível gerar o resumo. Usa Repetir para tentar novamente." : selected.processing.state === "cancelled" ? "O processamento desta reunião foi cancelado." : "O resumo aparecerá quando o processamento terminar."}</p></article>}
     {selected.summaries.map((summary) => <SummaryCard summary={summary} key={summary.id} onOpenTask={taskProps.onOpenSource}/>)}
@@ -1390,17 +1488,17 @@ function Meetings({ sessions, refresh, onError, target, onNotice, projects, tags
       {selected.speakers.map((speaker) => { const isEditing = editingSpeaker?.id === speaker.id; return <div className="participant-row" key={speaker.id}><div className="participant-field"><span>{speaker.kind === "self" ? "A minha voz" : "Participante"}</span>{isEditing ? <input maxLength={120} value={editingSpeaker.label} disabled={Boolean(busy)} onChange={(event) => setEditingSpeaker({ ...editingSpeaker, label: event.target.value })} autoFocus/> : <strong>{speaker.label}</strong>}</div><div className="participant-actions">{isEditing ? <><ActionButton className="text-button" onClick={() => saveSpeaker(speaker)} disabled={!editingSpeaker.label.trim() || Boolean(busy)}>Concluir</ActionButton><ActionButton className="text-button secondary-text" disabled={Boolean(busy)} onClick={() => setEditingSpeaker(null)}>Cancelar</ActionButton></> : <ActionButton className="text-button" disabled={Boolean(busy)} onClick={() => setEditingSpeaker({ id: speaker.id, label: speaker.label })}>Editar</ActionButton>}{speaker.kind !== "self" && !isEditing && <>{speaker.label !== "Outros" && <ActionButton className="text-button" onClick={() => mergeSpeaker(speaker)} disabled={Boolean(busy)}>{busy === `merge-${speaker.id}` && <Spinner/>}Fundir em Outros</ActionButton>}<ActionButton className="text-button danger" disabled={Boolean(busy)} onClick={() => removeSpeaker(speaker)}>Remover</ActionButton></>}</div></div>; })}</article>
     </section><section className="meeting-panel" hidden={meetingPanel !== "Notas"}>
     <Notes key={selected.id} meeting={selected} notes={selected.series ? selected.series_notes : selected.notes} sessions={sessions} projects={projects}
-      refresh={async () => { await open(selected.id); await refresh(); }} onError={onError} onOpenSource={taskProps.onOpenSource}
+      onSaved={savedMeetingNote} onDeleted={deletedMeetingNote} refresh={async () => { await Promise.all([open(selected.id), refresh(["notes"])]); }} onError={onError} onOpenSource={taskProps.onOpenSource}
       targetId={target?.noteId} OrganizationMenu={OrganizationMenu}/>
     </section><section className="meeting-panel" hidden={meetingPanel !== "Tarefas"}>
       <div className="notes-toolbar meeting-content-toolbar"><nav className="section-tabs" aria-label="Tarefas da reunião">{[["global", "Apenas globais"], ["occurrence", "Apenas desta reunião"], ["series", "Globais + desta reunião"]].map(([value, label]) => <ActionButton type="button" key={value} disabled={value === "global" && !selected.series} className={taskScope === value ? "active" : ""} aria-pressed={taskScope === value} onClick={() => setTaskScope(value)}>{label}</ActionButton>)}</nav><ActionButton type="button" className="primary-action" aria-expanded={meetingTaskCreateOpen} onClick={() => setMeetingTaskCreateOpen((value) => !value)}>Nova tarefa</ActionButton></div>
-      <TaskList key={selected.id} {...taskProps} refresh={async () => { await open(selected.id); await refresh(); }} gitlabStatus={{ ...taskProps.gitlabStatus, selected_repository_ids: null }} targetId={null} initialFilter="all" compactCreate createOpen={meetingTaskCreateOpen} onCreateOpenChange={setMeetingTaskCreateOpen} meetingContext={selected} globalCreate={taskScope === "global"} tasks={(selected.related_tasks || tasks).filter((task) => {
+      <TaskList key={selected.id} {...taskProps} onTaskSaved={savedMeetingTask} refresh={async () => { await Promise.all([open(selected.id), refresh(["tasks"])]); }} gitlabStatus={{ ...taskProps.gitlabStatus, selected_repository_ids: null }} targetId={null} initialFilter="all" compactCreate createOpen={meetingTaskCreateOpen} onCreateOpenChange={setMeetingTaskCreateOpen} meetingContext={selected} globalCreate={taskScope === "global"} tasks={(selected.related_tasks || tasks).filter((task) => {
         const global = Boolean(selected.series && task.series === selected.series);
         const occurrence = !task.series && task.session === selected.id;
         return taskScope === "global" ? global : taskScope === "occurrence" ? occurrence : global || occurrence;
       })} defaultSession={selected.id}/>
     </section><section className="meeting-panel" hidden={meetingPanel !== "Transcrição"}>
-    <AudioTrimEditor key={`${selected.id}-${selected.started_at}-${selected.ended_at}`} meeting={selected} disabled={Boolean(busy) || selected.status !== "complete" || ["pending", "processing"].includes(selected.processing.state)} onApplied={async () => { await open(selected.id); await refresh(); }} onError={onError} onNotice={onNotice}/>
+    <AudioTrimEditor key={`${selected.id}-${selected.started_at}-${selected.ended_at}`} meeting={selected} disabled={Boolean(busy) || selected.status !== "complete" || ["pending", "processing"].includes(selected.processing.state)} onApplied={async () => { await open(selected.id); refresh(["sessions", "summaries"]).catch((error) => onError(error.message)); }} onError={onError} onNotice={onNotice}/>
     {!groupedSegments.length && <p className="empty">A transcrição aparecerá quando estiver disponível.</p>}
     <div className="transcript">{groupedSegments.map((group) => {
       const editing = editingTranscript === group.id;
@@ -1412,11 +1510,11 @@ function Meetings({ sessions, refresh, onError, target, onNotice, projects, tags
       </article>;
     })}</div></section>
   </div>;
-  return <><OutlookCalendar target={target} onError={onError} onPrepare={async (meeting) => { setMeetingPanel("Notas"); await open(meeting.id); await refresh(); }}/><div className="meeting-list-filters">{filters}</div><h2>As tuas reuniões</h2><div className="card-list">{sessions.map((session) => {
+  return <><OutlookCalendar target={target} onError={onError} onPrepare={async (meeting) => { setMeetingPanel("Notas"); await open(meeting.id); refresh(["sessions"]).catch((error) => onError(error.message)); }}/><div className="meeting-list-filters">{filters}</div><h2>As tuas reuniões</h2><div className="card-list">{sessions.map((session) => {
     const project = projects.find((item) => item.id === session.project);
     return <article className="card meeting-card" onClick={() => { setMeetingPanel(session.status === "scheduled" ? "Notas" : "Resumo"); open(session.id); }} key={session.id}>
       <div><h3 className="outlook-event-title"><ActionButton type="button" className="meeting-open">{session.title || "Reunião sem título"}</ActionButton></h3>
-        <p>{formatDateTime(session.started_at)} · {session.status === "scheduled" ? "Agendada" : session.status === "complete" ? "Terminada" : session.status} · {session.language?.toUpperCase() || "A detetar idioma"}{session.series && <> · <span className="meeting-series-label">↻ Recorrente · Série: {session.series_title || "Série sem título"}</span></>}
+        <p>{formatDateTime(session.started_at)} · <span className={`meeting-session-status is-${session.status}`}>{session.status === "scheduled" ? "Agendada" : session.status === "active" ? "A decorrer" : session.status === "complete" ? "Terminada" : session.status}</span> · {session.language?.toUpperCase() || "A detetar idioma"}{session.series && <> · <span className="meeting-series-label">↻ Recorrente · Série: {session.series_title || "Série sem título"}</span></>}
           {project && <> · <a className="meeting-project-link" href={`#project-${project.id}`} onClick={(event) => { event.preventDefault(); event.stopPropagation(); onOpenProject(project.id); }}>{project.name}</a></>}
         </p></div><ProcessingBadge processing={session.processing}/>
     </article>;
@@ -1527,11 +1625,17 @@ export default function App() {
   const [taskCreateOpen, setTaskCreateOpen] = useState(false);
   const [autoMeetingEnabled, setAutoMeetingEnabled] = useState(() => localStorage.getItem("autoMeetingEnabled") !== "false");
   const [detectedMeetings, setDetectedMeetings] = useState({ calls: [], error: "" });
+  const automaticMeetingState = useRef(null);
+  automaticMeetingState.current = { enabled: autoMeetingEnabled, detected: detectedMeetings, recording: Boolean(meetingCapture), busy: captureBusy };
   const previousDetectionError = useRef("");
   const consumedMeetings = useRef(new Set()), captureTransition = useRef(false);
   const meetingEndNotice = useRef(null);
   const meetingEndAction = useRef(null);
   const [captureEndPrompt, setCaptureEndPrompt] = useState(null);
+  const [automaticMeetingChoice, setAutomaticMeetingChoice] = useState(null);
+  const pendingAutomaticStart = useRef(null), automaticStartSequence = useRef(0);
+  const automaticStartHandler = useRef(null);
+  const [automaticStartPrompt, setAutomaticStartPrompt] = useState(null);
   const trayCommandHandler = useRef(null), trayState = useRef(null);
   const [keepDisplayAwake, setKeepDisplayAwake] = useState(
     () => localStorage.getItem("keepDisplayAwake") === "true"
@@ -1560,33 +1664,55 @@ export default function App() {
     localStorage.setItem("keepDisplayAwake", String(keepDisplayAwake));
     window.notetaker?.setDisplayAwake(keepDisplayAwake);
   }, [keepDisplayAwake]);
-  const refreshGeneration = useRef(0);
-  const refresh = useCallback(async () => {
-    const generation = ++refreshGeneration.current;
+  const refreshRequests = useRef(new Map()), dataVersions = useRef({}), refreshRound = useRef(0);
+  const refresh = useCallback(async (only = null) => {
+    const round = ++refreshRound.current;
     try {
       // A failed secondary endpoint must not discard successfully loaded projects.
-      const endpoints = ["tasks", "sessions", "summaries", "active-listening-logs", "task-sections", "projects", "tags", "notes", "speakers", "gitlab"];
+      const endpoints = ["tasks", "sessions", "summaries", "active-listening-logs", "task-sections", "projects", "tags", "notes", "speakers", "gitlab", "notification-tasks"];
       const setters = [setTasks, setSessions, setSummaries, setLogs, setTaskSections, setProjects, setTags, setNotes, setParticipants, setGitlabStatus];
-      const loaded = await Promise.allSettled(endpoints.map((endpoint) => api(endpoint === "tasks" && dashboardTaskScope.current ? "/tasks/?repository_scope=all" : `/${endpoint}/`)));
-      if (generation !== refreshGeneration.current) return;
-      loaded.forEach((result, index) => { if (result.status === "fulfilled") setters[index](result.value); });
-      const failures = loaded.flatMap((result) => result.status === "rejected" ? [result.reason.message] : []);
+      const requested = Array.isArray(only) ? only : endpoints;
+      if (Array.isArray(only)) for (const endpoint of requested) dataVersions.current[endpoint] = (dataVersions.current[endpoint] || 0) + 1;
+      // Share pending reads and publish each result as it arrives, independently of slow services.
+      const loaded = await Promise.allSettled(endpoints.map((endpoint, index) => {
+        if (!requested.includes(endpoint)) return Promise.resolve(null);
+        // Notifications always compare all origins, independently of the visible selection.
+        const path = endpoint === "notification-tasks" || (endpoint === "tasks" && dashboardTaskScope.current) ? "/tasks/?repository_scope=all" : `/${endpoint}/`;
+        const versionKey = endpoint === "notification-tasks" ? "tasks" : endpoint;
+        const version = dataVersions.current[versionKey] || 0;
+        // Keep notification reads separate so they never replace the visible task list.
+        const requestKey = endpoint === "notification-tasks" ? "notification-tasks" : path;
+        const pending = refreshRequests.current.get(requestKey);
+        if (pending?.version === version) return pending.promise;
+        const entry = { version };
+        entry.promise = api(path).then((value) => {
+          if (version !== (dataVersions.current[versionKey] || 0)) throw new DOMException("Leitura anterior a uma alteração confirmada.", "AbortError");
+          setters[index]?.(value);
+          return value;
+        }).finally(() => { if (refreshRequests.current.get(requestKey) === entry) refreshRequests.current.delete(requestKey); });
+        refreshRequests.current.set(requestKey, entry);
+        return entry.promise;
+      }));
+      const failures = loaded.flatMap((result) => result.status === "rejected" && result.reason.name !== "AbortError" ? [result.reason.message] : []);
       if (failures.length) {
         refreshError.current = [...new Set(failures)].join(" ");
         setError(refreshError.current);
-      } else if (refreshError.current) {
+      } else if (!Array.isArray(only) && refreshError.current) {
         const recovered = refreshError.current;
         refreshError.current = "";
         setError((current) => current === recovered ? "" : current);
       }
-      if (loaded.slice(0, 3).some((result) => result.status === "rejected")) return;
-      const [nextTasks, nextSessions, nextSummaries] = loaded.slice(0, 3).map((result) => result.value);
+      if (Array.isArray(only) || [loaded[1], loaded[2], loaded[10]].some((result) => result.status === "rejected")) return;
+      const nextTasks = loaded[10].value, nextSessions = loaded[1].value, nextSummaries = loaded[2].value;
       const tracked = notificationState.current;
-      const nextTaskIds = new Set(nextTasks.map((task) => task.id));
+      if (round <= (tracked.round || 0)) return;
+      tracked.round = round;
+      // Remember previously seen tasks even if synchronization temporarily hides them.
+      const nextTaskIds = new Set([...tracked.taskIds, ...nextTasks.map((task) => task.id)]);
       const nextSummaryIds = new Set(nextSummaries.map((summary) => summary.id));
       if (tracked.initialized) {
         const newSummaries = nextSummaries.filter((summary) => summary.kind === "meeting" && !tracked.summaryIds.has(summary.id));
-        const newTasks = nextTasks.filter((task) => task.creation_source === "system" && !tracked.taskIds.has(task.id));
+        const newTasks = nextTasks.filter((task) => task.creation_source === "system" && !["done", "cancelled"].includes(task.status) && !tracked.taskIds.has(task.id));
         tracked.summaryIds = nextSummaryIds;
         tracked.taskIds = nextTaskIds;
         for (const summary of newSummaries) {
@@ -1603,11 +1729,43 @@ export default function App() {
       }
     } catch (nextError) { setError(nextError.message); }
   }, []);  useEffect(() => { refresh(); }, [refresh]);
+  // Apply acknowledged mutations immediately; older polling responses cannot undo them.
+  const taskSaved = useCallback((task) => {
+    dataVersions.current.tasks = (dataVersions.current.tasks || 0) + 1;
+    // Keep the current repository scope; meeting-only tasks are updated in their detail.
+    setTasks((items) => items.map((item) => item.id === task.id ? task : item));
+  }, []);
+  const noteSaved = useCallback((note) => {
+    dataVersions.current.notes = (dataVersions.current.notes || 0) + 1;
+    setNotes((items) => [note, ...items.filter((item) => item.id !== note.id)]);
+  }, []);
+  const noteDeleted = useCallback((id) => {
+    dataVersions.current.notes = (dataVersions.current.notes || 0) + 1;
+    setNotes((items) => items.filter((item) => item.id !== id));
+  }, []);
+  // Publishing confirmed organization edits also invalidates older polling reads.
+  const projectSaved = useCallback((item) => {
+    dataVersions.current.projects = (dataVersions.current.projects || 0) + 1;
+    setProjects((items) => [...items.filter((existing) => existing.id !== item.id), item].sort((a, b) => a.name.localeCompare(b.name)));
+  }, []);
+  const tagSaved = useCallback((item) => {
+    dataVersions.current.tags = (dataVersions.current.tags || 0) + 1;
+    setTags((items) => [...items.filter((existing) => existing.id !== item.id), item].sort((a, b) => a.name.localeCompare(b.name)));
+  }, []);
+  const tagDeleted = useCallback((id) => {
+    dataVersions.current.tags = (dataVersions.current.tags || 0) + 1;
+    setTags((items) => items.filter((item) => item.id !== id));
+  }, []);
+  const meetingDeleted = useCallback((id) => {
+    for (const endpoint of ["sessions", "tasks", "notes", "summaries", "speakers"]) dataVersions.current[endpoint] = (dataVersions.current[endpoint] || 0) + 1;
+    setSessions((items) => items.filter((item) => item.id !== id));
+  }, []);
   useEffect(() => {
     const changed = () => {
       searchRequest.current += 1; answerRequest.current += 1;
       setResults(null); setChatAnswer(null); setAsking(false);
       dashboardTaskScope.current = false; setTaskTarget(null);
+      for (const endpoint of ["tasks", "gitlab"]) dataVersions.current[endpoint] = (dataVersions.current[endpoint] || 0) + 1;
       setRepositoryRevision((value) => value + 1); refresh();
     };
     window.addEventListener(REPOSITORIES_CHANGED, changed);
@@ -1734,8 +1892,27 @@ export default function App() {
     finally { setGitlabBusy(false); }
   };
   // Manual and detected starts share one lock and the existing capture lifecycle.
-  const toggleMeeting = async (detectedCall = null, fromTray = false, preparedSessionId = null) => {
+  /** Cancellation is scoped to one detection; old Windows actions cannot cancel a later call. */
+  const cancelAutomaticStart = useCallback((requestId = null, userCancelled = false) => {
+    const pending = pendingAutomaticStart.current;
+    if (!pending || (requestId && pending.requestId !== requestId)) return;
+    clearTimeout(pending.timer);
+    pendingAutomaticStart.current = null;
+    setAutomaticStartPrompt(null);
+    window.notetaker?.dismissCaptureStart?.(pending.requestId).catch((error) => console.warn(error.message));
+    if (userCancelled) setNotice("Início automático da gravação cancelado.");
+  }, []);
+  useEffect(() => () => cancelAutomaticStart(), [cancelAutomaticStart]);
+  const [capturePhase, setCapturePhase] = useState("");
+  // Apply confirmed recording state before background list reconciliation.
+  const captureSessionSaved = (session) => {
+    if (!session?.id) return;
+    dataVersions.current.sessions = (dataVersions.current.sessions || 0) + 1;
+    setSessions((items) => [session, ...items.filter((item) => item.id !== session.id)].sort((a, b) => new Date(b.started_at) - new Date(a.started_at)));
+  };
+  const toggleMeeting = async (detectedCall = null, fromTray = false, preparedSessionId = null, selectedOutlookId = null) => {
     if (captureTransition.current || captureBusy || ((detectedCall || preparedSessionId) && meetingCapture)) return;
+    if (!detectedCall) cancelAutomaticStart();
     captureTransition.current = true;
     setError(""); setCaptureBusy(true);
     try {
@@ -1745,23 +1922,45 @@ export default function App() {
         setCaptureEndPrompt(null);
         window.notetaker?.dismissCaptureReminder?.().catch(() => console.warn("Não foi possível retirar a notificação da gravação."));
         detectedMeetings.calls.forEach((call) => consumedMeetings.current.add(call.id));
-        await meetingCapture.stop();
+        const completed = await meetingCapture.stop(setCapturePhase);
+        captureSessionSaved(completed);
         setMeetingCapture(null);
-        await refresh();
+        refresh(["sessions", "summaries"]).catch((error) => setError(error.message));
         if (activeEnabled) await startActiveMode();
         else window.notetaker?.setCaptureState("paused");
       } else {
+        // Resolve before stopping active listening or requesting capture permissions.
+        if (detectedCall && !preparedSessionId) {
+          const stillDetected = () => automaticMeetingState.current.enabled && !automaticMeetingState.current.detected.error && automaticMeetingState.current.detected.calls.some((call) => call.id === detectedCall.id && call.confirmed !== false);
+          if (!stillDetected()) { setAutomaticMeetingChoice(null); return; }
+          const candidates = await api(`/outlook/events/automatic-candidates/?${new URLSearchParams({ platform: detectedCall.id })}`);
+          if (!stillDetected()) { setAutomaticMeetingChoice(null); return; }
+          if (!Array.isArray(candidates)) throw new Error("Não foi possível identificar a reunião Outlook.");
+          const candidate = selectedOutlookId ? candidates.find((event) => event.id === Number(selectedOutlookId)) : candidates.length === 1 ? candidates[0] : null;
+          if (selectedOutlookId && !candidate) throw new Error("Esta reunião já não está disponível para iniciar. Atualiza o calendário e tenta novamente.");
+          if (!candidate && candidates.length > 1) {
+            setAutomaticMeetingChoice({ call: detectedCall, events: candidates, selectedId: String(candidates[0].id) });
+            return;
+          }
+          if (candidate) {
+            const prepared = await api(`/outlook/events/${candidate.id}/prepare/`, { method: "POST" });
+            preparedSessionId = prepared.id;
+            if (!stillDetected()) { setAutomaticMeetingChoice(null); return; }
+          }
+        }
+        setAutomaticMeetingChoice(null);
         meetingStarting.current = true;
         await stopActiveMode();
+        if (detectedCall && (!automaticMeetingState.current.enabled || automaticMeetingState.current.detected.error || !automaticMeetingState.current.detected.calls.some((call) => call.id === detectedCall.id && call.confirmed !== false))) throw new Error("A chamada deixou de estar confirmada. Podes iniciar a gravação manualmente.");
         const controller = await startCapture((nextError) => setError(nextError.message), microphoneId, Boolean(detectedCall) || fromTray || Boolean(activeEnabled && window.notetaker?.activateMeetingCapture), preparedSessionId);
         // Tray/button starts remain manual even if a call happens to be present.
         meetingEndNotice.current = { capture: controller, automatic: Boolean(detectedCall), lastNotifiedAt: 0 };
         setMeetingCapture(controller);
-        await refresh();
+        captureSessionSaved(controller.session);
+        refresh(["sessions"]).catch((error) => setError(error.message));
         window.notetaker?.setCaptureState("meeting");
         if (detectedCall) {
-          setNotice(`Reunião iniciada automaticamente: ${detectedCall.name}.`);
-          window.notetaker?.notify({ title: "Reunião iniciada", body: `Captura iniciada automaticamente: ${detectedCall.name}.` }).catch((error) => setError(error.message));
+          setNotice(`Reunião iniciada automaticamente: ${preparedSessionId ? controller.session.title : detectedCall.name}.`);
         }
       }
     } catch (nextError) {
@@ -1772,9 +1971,11 @@ export default function App() {
       meetingStarting.current = false;
       captureTransition.current = false;
       setCaptureBusy(false);
+      setCapturePhase("");
     }
   };
   // A stable subscription reads the latest handlers/state without stale closures.
+  automaticStartHandler.current = toggleMeeting;
   trayState.current = { recording: Boolean(meetingCapture), listeningEnabled: activeEnabled, busy: captureBusy };
   trayCommandHandler.current = async (action) => {
     try {
@@ -1791,6 +1992,8 @@ export default function App() {
     window.notetaker?.setTrayState?.(trayState.current);
   }, [meetingCapture, activeEnabled, captureBusy]);
   useEffect(() => {
+    const pending = pendingAutomaticStart.current;
+    if (pending && (!autoMeetingEnabled || detectedMeetings.error || meetingCapture || !detectedMeetings.calls.some((call) => call.id === pending.call.id && call.confirmed !== false))) cancelAutomaticStart();
     if (!autoMeetingEnabled || detectedMeetings.error) return;
     const present = new Set(detectedMeetings.calls.map((call) => call.id));
     for (const id of consumedMeetings.current) { if (!present.has(id)) consumedMeetings.current.delete(id); }
@@ -1798,13 +2001,28 @@ export default function App() {
       present.forEach((id) => consumedMeetings.current.add(id));
       return;
     }
-    if (captureBusy || captureTransition.current) return;
-    const next = detectedMeetings.calls.find((call) => !consumedMeetings.current.has(call.id));
+    if (captureBusy || captureTransition.current || pendingAutomaticStart.current) return;
+    const next = detectedMeetings.calls.find((call) => call.confirmed !== false && !consumedMeetings.current.has(call.id));
     if (!next) return;
     // Consume before awaiting: errors and manual stops must not cause restart loops.
     present.forEach((id) => consumedMeetings.current.add(id));
-    toggleMeeting(next);
-  }, [autoMeetingEnabled, detectedMeetings, meetingCapture, captureBusy]);
+    const requestId = `${Date.now()}-${++automaticStartSequence.current}`;
+    const scheduled = { requestId, call: next, timer: null };
+    pendingAutomaticStart.current = scheduled;
+    setAutomaticStartPrompt(scheduled);
+    window.notetaker?.notify({ title: "Reunião detetada — a iniciar...", body: `${next.name}. Podes cancelar o início automático da gravação.`, target: { kind: "capture-start", request_id: requestId } }).catch((error) => setError(error.message));
+    // Keep this deadline independent of detector re-renders. No meeting is created before it.
+    scheduled.timer = setTimeout(() => {
+      if (pendingAutomaticStart.current !== scheduled) return;
+      const current = automaticMeetingState.current;
+      cancelAutomaticStart(requestId);
+      if (!current.enabled || current.detected.error || current.recording || current.busy || captureTransition.current || !current.detected.calls.some((call) => call.id === next.id && call.confirmed !== false)) return;
+      automaticStartHandler.current?.(next);
+    }, 10_000);
+  }, [autoMeetingEnabled, detectedMeetings, meetingCapture, captureBusy, cancelAutomaticStart]);
+  useEffect(() => {
+    if (automaticMeetingChoice && (!autoMeetingEnabled || detectedMeetings.error || meetingCapture || !detectedMeetings.calls.some((call) => call.id === automaticMeetingChoice.call.id))) setAutomaticMeetingChoice(null);
+  }, [automaticMeetingChoice, autoMeetingEnabled, detectedMeetings, meetingCapture]);
   // Native actions are tied to a session, and rechecked against the latest state.
   meetingEndAction.current = async (action) => {
     const tracked = meetingEndNotice.current;
@@ -1818,6 +2036,10 @@ export default function App() {
     if (action.action === "stop") await toggleMeeting();
   };
   useEffect(() => window.notetaker?.onNotificationAction?.((action) => {
+    if (action.kind === "capture-start") {
+      if (action.action === "cancel") cancelAutomaticStart(action.request_id, true);
+      return;
+    }
     if (action.kind === "task-reminder") {
       if (action.error) setError(action.error);
       else { setNotice("Lembrete silenciado."); refresh(); }
@@ -1827,7 +2049,7 @@ export default function App() {
       meetingEndAction.current?.(action).catch(() => setError("Não foi possível responder à notificação. Usa Terminar reunião para parar a gravação."));
     }
   }), []);
-  // Three successful detector misses establish absence. Ignoring or declining
+  // The detector requires 30 seconds of confirmed absence. Ignoring or declining
   // never stops capture; one deadline survives the detector's frequent updates.
   useEffect(() => {
     const tracked = meetingEndNotice.current;
@@ -1910,7 +2132,7 @@ export default function App() {
   const openSource = useCallback(async (source) => {
     try {
       // The native click has already opened the app; the stop button is global.
-      if (source.kind === "capture-reminder") return;
+      if (["capture-reminder", "capture-start"].includes(source.kind)) return;
       if (source.kind === "outlook") {
         const event = await api(`/outlook/events/${source.object_id}/`);
         setProjectFilter(""); setTagFilter("");
@@ -1928,6 +2150,7 @@ export default function App() {
         const task = await api(`/tasks/${source.object_id}/`);
         setProjectFilter(""); setTagFilter("");
         setTasks((items) => [...items.filter((item) => item.id !== task.id), task]);
+        dataVersions.current.tasks = (dataVersions.current.tasks || 0) + 1;
         dashboardTaskScope.current = Boolean(source.fromDashboard);
         setTaskTarget({ id: task.id, nonce: Date.now(), fromDashboard: Boolean(source.fromDashboard) }); setView("Tarefas"); setContentDetail(null);
       } else if (source.kind === "note" && !source.meeting_id) {
@@ -1945,6 +2168,7 @@ export default function App() {
   }, []);
   useEffect(() => window.notetaker?.onNotificationOpen(openSource), [openSource]);
   const selectView = (nextView) => {
+    if (dashboardTaskScope.current) dataVersions.current.tasks = (dataVersions.current.tasks || 0) + 1;
     dashboardTaskScope.current = false;
     setTaskTarget(null); setContentDetail(null);
     if (nextView === "Projetos") setProjectTarget(null);
@@ -1970,7 +2194,7 @@ export default function App() {
   };
   const organizationTasks = tasks.filter((item) => matchesOrganization(item, projectFilter, tagFilter, sessions, true));
   const organizationSessions = sessions.filter((item) => matchesOrganization(item, projectFilter, "", []));
-  const taskProps = { gitlabStatus: taskTarget?.fromDashboard ? { ...gitlabStatus, selected_repository_ids: null } : gitlabStatus, sections: taskSections, refresh, onError: setError, projects, tags, sessions, onOpenSource: openSource, targetId: taskTarget?.id, targetKey: taskTarget?.nonce };
+  const taskProps = { gitlabStatus: taskTarget?.fromDashboard ? { ...gitlabStatus, selected_repository_ids: null } : gitlabStatus, sections: taskSections, refresh, onTaskSaved: taskSaved, onError: setError, projects, tags, sessions, onOpenSource: openSource, targetId: taskTarget?.id, targetKey: taskTarget?.nonce };
   // Creation time controls freshness; summary_date identifies the day being summarized.
   const dailySummaries = useMemo(() => summaries.filter((item) => item.kind === "daily")
     .sort((left, right) => (Date.parse(right.created_at) || 0) - (Date.parse(left.created_at) || 0) || right.id - left.id), [summaries]);
@@ -1997,8 +2221,12 @@ export default function App() {
       <ActionButton type="button" className="sidebar-control" role="switch" aria-label="Sincronização GitLab" aria-checked={Boolean(gitlabStatus?.enabled)} disabled={gitlabBusy || !gitlabStatus || (!gitlabStatus.enabled && !gitlabStatus.has_token)} onClick={toggleGitLab} title={gitlabStatus?.error || (!gitlabStatus?.has_token ? "Configura o token GitLab nas Definições." : gitlabStatus.enabled ? "Sincronização GitLab ativa" : "Sincronização GitLab desativada")}>
         <span aria-hidden="true" className={gitlabStatus?.enabled && gitlabStatus.has_token && !gitlabStatus.error ? "live-dot" : "idle-dot"}/><span aria-hidden="true"><GitLabIcon/></span><span className="sidebar-control-label">GitLab</span><span aria-hidden="true" className="sidebar-toggle"/>
       </ActionButton>
-    </div></aside><section className={`content ${view === "Hoje" ? "today-page" : ""}`}>{!(view === "Reuniões" && meetingDetailOpen) && <header><div className="header-title"><p className="eyebrow">LOCAL · PRIVADO</p><h1>{view}</h1></div><div className="header-question"><AIQuestionBar onOpenSource={openSource} panelContainer={aiQuestionPanel}/></div><div className="header-actions"><div className="daily-summary-button"><ActionButton onClick={() => generateDaily(localDateValue())} disabled={Boolean(dailyJob)}>{dailyJob && <Spinner/>}Resumo do dia</ActionButton><DailySummaryPicker summaries={dailySummaries.slice(0, 5)} date={dailyDate} onDateChange={setDailyDate} busy={Boolean(dailyJob)} onGenerate={generateSelectedDaily}/></div><ActionButton className={`capture ${meetingCapture ? "active" : ""}`} onClick={() => toggleMeeting()} disabled={captureBusy}>{captureBusy && <Spinner/>}{meetingCapture ? "Terminar reunião" : "Iniciar reunião"}</ActionButton></div></header>}
+      <AppVersion/>
+    </div></aside><section className={`content ${view === "Hoje" ? "today-page" : ""}`}>{!(view === "Reuniões" && meetingDetailOpen) && <header><div className="header-title"><p className="eyebrow">LOCAL · PRIVADO</p><h1>{view}</h1></div><div className="header-question"><AIQuestionBar onOpenSource={openSource} panelContainer={aiQuestionPanel}/></div><div className="header-actions"><div className="daily-summary-button"><ActionButton onClick={() => generateDaily(localDateValue())} disabled={Boolean(dailyJob)}>{dailyJob && <Spinner/>}Resumo do dia</ActionButton><DailySummaryPicker summaries={dailySummaries.slice(0, 5)} date={dailyDate} onDateChange={setDailyDate} busy={Boolean(dailyJob)} onGenerate={generateSelectedDaily}/></div><ActionButton className={`capture ${meetingCapture ? "active" : ""}`} onClick={() => toggleMeeting()} disabled={captureBusy}>{captureBusy && <Spinner/>}{capturePhase || (meetingCapture ? "Terminar reunião" : "Iniciar reunião")}</ActionButton></div></header>}
     <div ref={aiQuestionPanel} hidden={view === "Reuniões" && meetingDetailOpen}/>
+    {capturePhase && <div className="notice" role="status">{capturePhase}</div>}
+    {automaticStartPrompt && <div className="notice capture-end-prompt" role="status"><span>Reunião detetada — a iniciar... · {automaticStartPrompt.call.name}</span><ActionButton type="button" onClick={() => cancelAutomaticStart(automaticStartPrompt.requestId, true)}>Cancelar gravação</ActionButton></div>}
+    {automaticMeetingChoice && <div className="notice capture-end-prompt" role="status"><label>Existem várias reuniões Outlook possíveis. Qual estás a iniciar?<Select aria-label="Reunião Outlook para a gravação automática" value={automaticMeetingChoice.selectedId} disabled={captureBusy} onChange={(event) => setAutomaticMeetingChoice((current) => current && ({ ...current, selectedId: event.target.value }))}>{automaticMeetingChoice.events.map((event) => <option key={event.id} value={event.id}>{event.title} · {formatDateTime(event.starts_at)}</option>)}</Select></label><ActionButton type="button" disabled={captureBusy || !autoMeetingEnabled || Boolean(detectedMeetings.error) || !detectedMeetings.calls.some((call) => call.id === automaticMeetingChoice.call.id)} onClick={() => toggleMeeting(automaticMeetingChoice.call, false, null, automaticMeetingChoice.selectedId)}>Iniciar nesta reunião</ActionButton><ActionButton type="button" disabled={captureBusy} onClick={() => setAutomaticMeetingChoice(null)}>Cancelar</ActionButton></div>}
     {captureEndPrompt !== null && <div className="notice capture-end-prompt" role="alert">
       <span>A chamada terminou. Queres parar a gravação?</span>
       <ActionButton disabled={captureBusy} onClick={() => meetingEndAction.current?.({ meeting_id: captureEndPrompt, action: "stop" })}>Sim</ActionButton>
@@ -2006,11 +2234,11 @@ export default function App() {
     </div>}
     {error && <div className="error">{error}<ActionButton onClick={() => setError("")}>×</ActionButton></div>}{notice && <div className="notice">{notice}<ActionButton onClick={() => setNotice("")}>×</ActionButton></div>}
     {view === "Pesquisa" && <div className="task-visible-filters">{organizationFilters}</div>}
-    {view === "Notas" && <Notes notes={notes} sessions={sessions} projects={projects} refresh={refresh} onError={setError} onOpenSource={openSource} targetId={contentDetail?.id} OrganizationMenu={OrganizationMenu}/>}
-    {view === "Projetos" && <Projects target={projectTarget} taskProps={taskProps} projects={projects} tags={tags} sessions={sessions} tasks={tasks} notes={notes} summaries={summaries} refresh={refresh} onError={setError} onOpen={openSource} onProjectSaved={(item) => setProjects((items) => [...items.filter((existing) => existing.id !== item.id), item].sort((a, b) => a.name.localeCompare(b.name)))} onTagSaved={(item) => setTags((items) => [...items.filter((existing) => existing.id !== item.id), item].sort((a, b) => a.name.localeCompare(b.name)))}/>}
+    {view === "Notas" && <Notes notes={notes} sessions={sessions} projects={projects} onSaved={noteSaved} onDeleted={noteDeleted} refresh={() => refresh(["notes"])} onError={setError} onOpenSource={openSource} targetId={contentDetail?.id} OrganizationMenu={OrganizationMenu}/>}
+    {view === "Projetos" && <Projects target={projectTarget} taskProps={taskProps} projects={projects} tags={tags} sessions={sessions} tasks={tasks} notes={notes} summaries={summaries} refresh={refresh} onError={setError} onOpen={openSource} onProjectSaved={projectSaved} onTagSaved={tagSaved} onTagDeleted={tagDeleted}/>}
     {view === "Hoje" && <TodayDashboard projects={projects} tags={tags} sessions={sessions} gitlabStatus={gitlabStatus} onOpen={openSource} onError={setError} onShowTasks={() => selectView("Tarefas")}/>}
-    {view === "Tarefas" && <TaskList {...taskProps} initialFilter="mine" settingsFilters={organizationFilters} activeFilterCount={activeOrganizationFilterCount} tasks={organizationTasks} showSections createOpen={taskCreateOpen} onCreateOpenChange={setTaskCreateOpen}/>} {view === "Hoje" && latestDaily && <details className="card today-daily-summary"><summary>Resumo do dia</summary><SummaryCard summary={latestDaily} title={latestDaily.summary_date ? `Resumo de ${formatCalendarDate(latestDaily.summary_date)}` : "Resumo mais recente"}/></details>} {view === "Reuniões" && <Meetings onStopMeeting={() => toggleMeeting()} filters={organizationFilters} onDetailChange={setMeetingDetailOpen} captureBusy={captureBusy} recording={Boolean(meetingCapture)} onStartMeeting={(id) => toggleMeeting(null, false, id)} onOpenProject={(id) => openSource({ kind: "project", object_id: id })} tasks={tasks} taskProps={taskProps} projects={projects} tags={tags} key={meetingsKey} sessions={organizationSessions} refresh={refresh} onError={setError} target={meetingTarget} onNotice={setNotice}/>} {view === "Pesquisa" && <><div className="search"><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Pesquisar ou perguntar sobre as reuniões…"/><ActionButton type="button" onClick={ask} disabled={asking}>{asking && <Spinner/>}{asking ? "A pensar…" : "Pesquisa de IA"}</ActionButton></div>{contentDetail && <article className="card"><h3>{contentDetail.title || "Nota pessoal"}</h3><p>{contentDetail.body}</p><OrganizationMenu item={contentDetail} projects={projects} tags={tags} onSave={async (changes) => {
-      try { const saved = await api(`/notes/${contentDetail.id}/`, { method: "PATCH", body: JSON.stringify(changes) }); setContentDetail(saved); await refresh(); }
+    {view === "Tarefas" && <TaskList {...taskProps} initialFilter="mine" settingsFilters={organizationFilters} activeFilterCount={activeOrganizationFilterCount} tasks={organizationTasks} showSections createOpen={taskCreateOpen} onCreateOpenChange={setTaskCreateOpen}/>} {view === "Hoje" && latestDaily && <details className="card today-daily-summary"><summary>Resumo do dia</summary><SummaryCard summary={latestDaily} title={latestDaily.summary_date ? `Resumo de ${formatCalendarDate(latestDaily.summary_date)}` : "Resumo mais recente"}/></details>} {view === "Reuniões" && <Meetings onNoteSaved={noteSaved} onNoteDeleted={noteDeleted} onMeetingDeleted={meetingDeleted} onStopMeeting={() => toggleMeeting()} filters={organizationFilters} onDetailChange={setMeetingDetailOpen} captureBusy={captureBusy} recording={Boolean(meetingCapture)} onStartMeeting={(id) => toggleMeeting(null, false, id)} onOpenProject={(id) => openSource({ kind: "project", object_id: id })} tasks={tasks} taskProps={taskProps} projects={projects} tags={tags} key={meetingsKey} sessions={organizationSessions} refresh={refresh} onError={setError} target={meetingTarget} onNotice={setNotice}/>} {view === "Pesquisa" && <><div className="search"><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Pesquisar ou perguntar sobre as reuniões…"/><ActionButton type="button" onClick={ask} disabled={asking}>{asking && <Spinner/>}{asking ? "A pensar…" : "Pesquisa de IA"}</ActionButton></div>{contentDetail && <article className="card"><h3>{contentDetail.title || "Nota pessoal"}</h3><p>{contentDetail.body}</p><OrganizationMenu item={contentDetail} projects={projects} tags={tags} onSave={async (changes) => {
+      try { const saved = await api(`/notes/${contentDetail.id}/`, { method: "PATCH", body: JSON.stringify(changes) }); setContentDetail(saved); noteSaved(saved); refresh(["notes"]).catch((error) => setError(error.message)); }
       catch (nextError) { setError(nextError.message); }
     }}/><ActionButton onClick={() => setContentDetail(null)}>Fechar</ActionButton></article>}{chatAnswer && <article className="card answer"><h3>Resposta</h3><p>{chatAnswer.answer}</p>{chatAnswer.warning && <small>{chatAnswer.warning}</small>}<ReferenceInfo label="Fontes da resposta">{chatAnswer.sources?.length ? <span className="answer-sources">{chatAnswer.sources.map((source) => <ActionButton key={source.id} onClick={() => openSource(source)}><span>{source.meeting_title} · {source.speaker}</span><small>{source.text}</small></ActionButton>)}</span> : <span className="reference-text">Sem evidência suficiente.</span>}</ReferenceInfo></article>}{searchLoading && <p role="status">A pesquisar…</p>}{visibleResults && <div className="card-list search-results">{visibleResults.sources?.length ? visibleResults.sources.map((source) => <ActionButton className="card search-result" key={source.id} onClick={() => openSource(source)}><div className="search-result-meta"><span>{{segment: "Transcrição", summary: "Resumo", note: "Nota", task: "Tarefa", session: "Reunião"}[source.kind]}</span><span>{source.title || source.meeting_title}</span></div><p>{source.text}</p></ActionButton>) : <div className="empty">Não foram encontrados resultados locais.</div>}{visibleResults.has_more && <ActionButton type="button" className="secondary-action" onClick={loadMoreSearch} disabled={loadingMore} aria-busy={loadingMore}>{loadingMore && <Spinner/>}{loadingMore ? "A carregar…" : "Ver mais"}</ActionButton>}</div>}</>} {view === "Definições" && <Settings ai={ai} onOpenAISetup={() => setAISetupOpen(true)} microphoneId={microphoneId} setMicrophoneId={setMicrophoneId}
   keepDisplayAwake={keepDisplayAwake} setKeepDisplayAwake={setKeepDisplayAwake} autoMeetingEnabled={autoMeetingEnabled} setAutoMeetingEnabled={setAutoMeetingEnabled} onError={setError}/>} {view === "Definições" && <><OutlookSettings onError={setError}/><GitLabSettings onError={setError} refresh={refresh}/></>} {view === "Logs" && <ListeningLogs logs={logs}/>}</section></main>;

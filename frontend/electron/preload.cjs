@@ -28,6 +28,7 @@ contextBridge.exposeInMainWorld("notetaker", {
   },
   notify: (payload) => ipcRenderer.invoke("notification:show", payload),
   dismissCaptureReminder: () => ipcRenderer.invoke("notification:capture:dismiss"),
+  dismissCaptureStart: (requestId) => ipcRenderer.invoke("notification:capture-start:dismiss", requestId),
   onNotificationAction: (callback) => {
     const listener = (_event, action) => callback(action);
     ipcRenderer.on("notification:action", listener);

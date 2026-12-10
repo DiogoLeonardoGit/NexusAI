@@ -60,7 +60,7 @@ const rule = (line) => /^ {0,3}(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$/.tes
 const blockStart = (line) => fenceStart(line) || heading(line) || rule(line) || listItem(line) || /^ {0,3}>/.test(line);
 
 // Parse nested lists and quotations in bounded recursion; unsupported syntax stays readable.
-function blocks(lines, depth = 0) {
+function blocks(lines, depth = 0, offsets = [], checklistOptions = {}) {
   if (depth > 12) return <p>{lines.join("\n")}</p>;
   const result = [];
   let index = 0;
@@ -87,9 +87,12 @@ function blocks(lines, depth = 0) {
     }
     if (rule(line)) { result.push(<hr key={key}/>); index++; continue; }
     if (/^ {0,3}>/.test(line)) {
-      const quoted = [];
-      while (index < lines.length && /^ {0,3}>/.test(lines[index])) quoted.push(lines[index++].replace(/^ {0,3}> ?/, ""));
-      result.push(<blockquote key={key}>{blocks(quoted, depth + 1)}</blockquote>); continue;
+      const quoted = [], quotedOffsets = [];
+      while (index < lines.length && /^ {0,3}>/.test(lines[index])) {
+        const prefix = lines[index].match(/^ {0,3}> ?/)[0].length;
+        quotedOffsets.push(offsets[index] + prefix); quoted.push(lines[index++].slice(prefix));
+      }
+      result.push(<blockquote key={key}>{blocks(quoted, depth + 1, quotedOffsets, checklistOptions)}</blockquote>); continue;
     }
     const firstItem = listItem(line);
     if (firstItem) {
@@ -97,15 +100,25 @@ function blocks(lines, depth = 0) {
       while (index < lines.length) {
         const item = listItem(lines[index]);
         if (!item || item[1].length !== indent || /^\d/.test(item[2]) !== ordered) break;
-        const itemLines = [item[4]], contentIndent = indent + item[2].length + 1;
+        const marker = lines[index].match(/^ *([-+*]|\d+[.)])\s+\[([ xX])\]/);
+        const checkboxOffset = marker ? offsets[index] + marker[0].length - 2 : null;
+        const itemLines = [item[4]], itemOffsets = [offsets[index] + lines[index].length - item[4].length], contentIndent = indent + item[2].length + 1;
         index++;
         while (index < lines.length && lines[index].trim() && /^ +/.test(lines[index]) && lines[index].match(/^ */)[0].length > indent) {
-          itemLines.push(lines[index].slice(Math.min(contentIndent, lines[index].match(/^ */)[0].length))); index++;
+          const removed = Math.min(contentIndent, lines[index].match(/^ */)[0].length);
+          itemOffsets.push(offsets[index] + removed); itemLines.push(lines[index].slice(removed)); index++;
         }
         const checklist = item[3] !== undefined;
-        items.push(<li key={items.length} className={checklist ? "markdown-check-item" : undefined}>
-          {checklist && <input type="checkbox" checked={item[3].toLowerCase() === "x"} disabled readOnly aria-label={item[4]}/>}
-          {blocks(itemLines, depth + 1)}
+        const checked = checklist && item[3].toLowerCase() === "x";
+        const interactive = checklist && Boolean(checklistOptions.onChange);
+        const toggle = (value) => { if (interactive && !checklistOptions.disabled) checklistOptions.onChange(checkboxOffset, value); };
+        items.push(<li key={items.length} className={checklist ? `markdown-check-item ${checked ? "is-checked" : ""} ${interactive ? "is-interactive" : ""}` : undefined}
+          onClick={interactive ? (event) => {
+            if (event.target.closest("li") !== event.currentTarget || event.target.closest("a, button, input, textarea, select, pre")) return;
+            event.stopPropagation(); toggle(!checked);
+          } : undefined}>
+          {checklist && <input type="checkbox" checked={checked} disabled={!interactive || checklistOptions.disabled} readOnly={!interactive} aria-label={item[4]} onClick={(event) => event.stopPropagation()} onChange={(event) => toggle(event.target.checked)}/>}
+          {blocks(itemLines, depth + 1, itemOffsets, checklistOptions)}
         </li>);
       }
       const List = ordered ? "ol" : "ul";
@@ -120,6 +133,8 @@ function blocks(lines, depth = 0) {
   return result;
 }
 
-export default function MarkdownBody({ text = "", className = "" }) {
-  return <div className={`markdown-body ${className}`}>{blocks(text.replace(/\r\n?/g, "\n").split("\n"))}</div>;
+export default function MarkdownBody({ text = "", className = "", onChecklistChange, checklistDisabled = false, sourceOffset = 0 }) {
+  // Retain original character positions through CRLF, quotations and nested lists.
+  const offsets = [sourceOffset, ...Array.from(text.matchAll(/\r\n|\r|\n/g), (match) => sourceOffset + match.index + match[0].length)];
+  return <div className={`markdown-body ${className}`} aria-busy={onChecklistChange && checklistDisabled || undefined}>{blocks(text.split(/\r\n|\r|\n/), 0, offsets, { onChange: onChecklistChange, disabled: checklistDisabled })}</div>;
 }

@@ -115,7 +115,11 @@ export default function GitLabSettings({ onError, refresh }) {
   const run = async (operation) => {
     if (busy) return;
     setBusy(true);
-    try { await operation(); await load(); await refresh(); }
+    try {
+      await operation();
+      await load();
+      refresh(["gitlab", "tasks", "tags", "task-sections"]).catch((error) => onError(error.message));
+    }
     catch (error) { onError(error.message); }
     finally { setBusy(false); }
   };
@@ -216,7 +220,7 @@ export default function GitLabSettings({ onError, refresh }) {
             try { await api(`/gitlab/sync/?repository_id=${added.id}`, { method: "POST" }); }
             catch (error) { onError(error.message); }
           }
-          await refresh();
+          refresh(["gitlab", "tasks", "tags", "task-sections"]).catch((error) => onError(error.message));
         } catch (error) { onError(error.message); }
         finally { setBusy(false); }
       }}>
@@ -236,7 +240,7 @@ export default function GitLabSettings({ onError, refresh }) {
         setCategory(null); setDraft(null); setConfig(null); setRepositoryId(value.repositories[0]?.id || 1);
         setSavedMessage("Repositório desvinculado. As tarefas, notas e tempos foram preservados.");
         if ((value.repositories[0]?.id || 1) === repositoryId) await load();
-        await refresh();
+        refresh(["gitlab", "tasks", "tags", "task-sections"]).catch((error) => onError(error.message));
       } catch (error) { onError(error.message); }
       finally { setBusy(false); }
     }}>Desvincular repositório</ActionButton></div>

@@ -20,7 +20,7 @@ function readNoteOrder() {
 }
 
 // One catalogue for existing meeting notes and independent personal notes.
-export default function Notes({ notes, sessions, projects, refresh, onError, onOpenSource, targetId, OrganizationMenu, meeting: scopeMeeting = null }) {
+export default function Notes({ notes, sessions, projects, refresh, onError, onOpenSource, targetId, OrganizationMenu, onSaved, onDeleted, meeting: scopeMeeting = null }) {
   const [kind, setKind] = useState("personal"), [query, setQuery] = useState("");
   const [project, setProject] = useState("");
   const [scope, setScope] = useState("series");
@@ -82,9 +82,11 @@ export default function Notes({ notes, sessions, projects, refresh, onError, onO
         body: JSON.stringify({ title: draft.title.trim(), body: draft.body.trim(),
           session: draft.series ? null : draft.session ? Number(draft.session) : null, series: draft.series || null, project: draft.project ? Number(draft.project) : null }),
       });
+      onSaved?.(saved);
       setDraft(null); setKind("all"); setQuery(""); setProject(""); setHighlight(saved.id);
       if (scopeMeeting && saved.series && scope === "occurrence") setScope("series");
-      await refresh();
+      if (onSaved) Promise.resolve(refresh()).catch((error) => onError(error.message));
+      else await refresh();
     } catch (error) { onError(error.message); }
     finally { setBusy(false); }
   };
@@ -94,9 +96,11 @@ export default function Notes({ notes, sessions, projects, refresh, onError, onO
     setBusy(true); setDeletingId(note.id);
     try {
       await api(`/notes/${note.id}/`, { method: "DELETE" });
+      onDeleted?.(note.id);
       if (draft?.id === note.id) setDraft(null);
       if (highlight === note.id) { setHighlight(null); scrolledTarget.current = null; }
-      await refresh();
+      if (onDeleted) Promise.resolve(refresh()).catch((error) => onError(error.message));
+      else await refresh();
     } catch (error) { onError(error.message); }
     finally { setBusy(false); setDeletingId(null); }
   };
@@ -149,7 +153,7 @@ export default function Notes({ notes, sessions, projects, refresh, onError, onO
         {isEditing ? associationFields : <div className="note-meta"><small>{note.series ? `Global · ${note.series_title || "Série de reuniões"}` : note.session ? meeting?.title || "Nota de reunião" : "Nota pessoal"} · {formatDateTime(note.updated_at)}</small>
           {note.source_meeting_id && !scopeMeeting && <ActionButton type="button" className="text-button" onClick={() => onOpenSource({ kind: "note", object_id: note.id, meeting_id: note.source_meeting_id })}>Ver na reunião</ActionButton>}
           <OrganizationMenu item={note} sessions={note.series ? undefined : sessions} projects={projects} onSave={async (changes) => {
-            try { await api(`/notes/${note.id}/`, { method: "PATCH", body: JSON.stringify(changes) }); await refresh(); }
+            try { const saved = await api(`/notes/${note.id}/`, { method: "PATCH", body: JSON.stringify(changes) }); onSaved?.(saved); if (onSaved) Promise.resolve(refresh()).catch((error) => onError(error.message)); else await refresh(); }
             catch (error) { onError(error.message); }
           }}/>
         </div>}

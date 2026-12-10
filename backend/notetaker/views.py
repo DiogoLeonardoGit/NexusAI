@@ -1,11 +1,12 @@
 import uuid
 import re
+from contextlib import nullcontext
 from datetime import timedelta
 from pathlib import Path
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models import F, Q
+from django.db.models import F, Prefetch, Q
 from django.http import HttpResponse, FileResponse
 from django.utils.html import escape
 from django.utils.dateparse import parse_date, parse_datetime
@@ -180,7 +181,7 @@ def gitlab_settings(request):
     """Configure an opt-in connection without mixing existing remote identities."""
     from .services import gitlab
     from .services.gitlab_sync import connection, sync_lock
-    with sync_lock:
+    with sync_lock if request.method == "PATCH" else nullcontext():
         from .services.gitlab_repositories import repository, workflow_key
         config = repository(request.query_params.get("repository_id"))
         if request.method == "PATCH":
@@ -391,20 +392,19 @@ def gitlab_milestones(request):
 def gitlab_members(request):
     """Expose the live member catalogue without enabling or performing remote writes."""
     from .services import gitlab
-    from .services.gitlab_sync import connection, sync_lock
-    with sync_lock:
-        from .services.gitlab_repositories import repository
-        config = repository(request.query_params.get("repository_id"))
-        if not config.enabled:
-            return Response({"detail": "Ativa a sincronização GitLab para consultar pessoas."}, status=400)
-        try:
-            client = gitlab.GitLabClient(config)
-            project_id = config.project_id or client.project()["id"]
-            user_id = config.user_id or client.get("/user")["id"]
-            return Response([{**item, "is_self": item["id"] == user_id}
-                             for item in client.members(project_id)])
-        except gitlab.GitLabError as exc:
-            return Response({"detail": str(exc)}, status=502)
+    from .services.gitlab_repositories import repository
+    # These are guarded GETs; do not hold the write/sync lock during network waits.
+    config = repository(request.query_params.get("repository_id"))
+    if not config.enabled:
+        return Response({"detail": "Ativa a sincronização GitLab para consultar pessoas."}, status=400)
+    try:
+        client = gitlab.GitLabClient(config)
+        project_id = config.project_id or client.project()["id"]
+        user_id = config.user_id or client.get("/user")["id"]
+        return Response([{**item, "is_self": item["id"] == user_id}
+                         for item in client.members(project_id)])
+    except gitlab.GitLabError as exc:
+        return Response({"detail": str(exc)}, status=502)
 
 
 @api_view(["POST"])
@@ -456,6 +456,12 @@ def active_listening(request):
 
 class CaptureSessionViewSet(viewsets.ModelViewSet):
     queryset = CaptureSession.objects.all()
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        if self.request.method == "GET":
+            queryset = queryset.select_related("recurring_series", "outlook_event__series", "outlook_event__session__recurring_series").prefetch_related("tags", "processingjob_set", "audio_chunks", "summaries")
+        return queryset
 
     @action(detail=True, methods=["post"])
     def start(self, request, pk=None):
@@ -538,8 +544,16 @@ class CaptureSessionViewSet(viewsets.ModelViewSet):
         return CaptureSessionDetailSerializer if self.action == "retrieve" else CaptureSessionSerializer
 
     def perform_destroy(self, instance):
-        for chunk in instance.audio_chunks.exclude(file_path=""):
-            delete_audio_file(chunk)
+        deleted = []
+        try:
+            for chunk in instance.audio_chunks.exclude(file_path=""):
+                if delete_audio_file(chunk, persist=False):
+                    deleted.append(chunk.pk)
+        finally:
+            # Preserve cleared metadata even if a later file cannot be removed.
+            # One write replaces an update per chunk before the existing cascade.
+            if deleted:
+                AudioChunk.objects.filter(pk__in=deleted).update(file_path="", size_bytes=0)
         super().perform_destroy(instance)
 
     @action(detail=True, methods=["post"])
@@ -901,7 +915,7 @@ class TaskSectionViewSet(viewsets.ModelViewSet):
 
 
 class TaskViewSet(viewsets.ModelViewSet):
-    queryset = Task.objects.select_related("session", "series__project", "source_segment", "gitlab").prefetch_related("tags", "time_entries").all()
+    queryset = Task.objects.select_related("session", "series__project", "source_segment", "gitlab__connection").prefetch_related("tags", "time_entries").all()
     serializer_class = TaskSerializer
 
     @action(detail=False, methods=["post"], parser_classes=[MultiPartParser], url_path="description-uploads")
@@ -915,7 +929,10 @@ class TaskViewSet(viewsets.ModelViewSet):
     def dispatch(self, request, *args, **kwargs):
         """Serialize local task edits against reconciliation to preserve outbox baselines."""
         from .services.gitlab_sync import sync_lock
-        if request.method in {"POST", "PATCH", "PUT", "DELETE"}:
+        # Checklist writes acquire this lock without waiting inside their action,
+        # after DRF authentication/validation, so a sync cannot strand the UI.
+        checklist = self.action_map.get(request.method.lower()) == "checklist"
+        if request.method in {"POST", "PATCH", "PUT", "DELETE"} and not checklist:
             with sync_lock:
                 return super().dispatch(request, *args, **kwargs)
         return super().dispatch(request, *args, **kwargs)
@@ -923,6 +940,8 @@ class TaskViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         queryset = super().get_queryset()
         task_status = self.request.query_params.get("status")
+        if self.request.method == "GET":
+            queryset = queryset.prefetch_related(Prefetch("reminders", queryset=Reminder.objects.exclude(status=Reminder.Status.CANCELLED).order_by("-created_at"), to_attr="display_reminders"))
         owner = self.request.query_params.get("owner")
         if task_status:
             queryset = queryset.filter(status=task_status)
@@ -945,6 +964,44 @@ class TaskViewSet(viewsets.ModelViewSet):
                 queryset = visible_tasks(queryset, identifiers=[int(scope)])
         # Dated tasks come first; missing deadlines fall back to newest creation.
         return queryset.order_by(F("due_at").asc(nulls_last=True), "-created_at", "-pk")
+
+    @action(detail=True, methods=["post"])
+    def checklist(self, request, pk=None):
+        """Change one acknowledged Markdown marker; retain normal validation/outbox safety."""
+        from .services.gitlab_sync import sync_lock
+        if not isinstance(request.data, dict) or set(request.data) != {"description", "offset", "checked"}:
+            raise ValidationError("Envia apenas a descrição original, a posição e o estado da caixa.")
+        original, offset, checked = request.data["description"], request.data["offset"], request.data["checked"]
+        if not isinstance(original, str) or type(offset) is not int or type(checked) is not bool:
+            raise ValidationError("Item de checklist inválido.")
+        # Browser offsets count UTF-16 units; Python strings count code points.
+        # Preserve positions after emoji and reject indices inside a surrogate pair.
+        try:
+            encoded = original.encode("utf-16-le")
+            if not 0 < offset < len(encoded) // 2 - 1:
+                raise ValueError
+            offset = len(encoded[:offset * 2].decode("utf-16-le"))
+        except (UnicodeError, ValueError):
+            raise ValidationError("Posição de checklist inválida.")
+        if not 0 < offset < len(original) - 1 or original[offset - 1] != "[" or original[offset + 1] != "]" or original[offset] not in " xX":
+            raise ValidationError("A posição não corresponde a uma caixa da checklist.")
+        if not sync_lock.acquire(blocking=False):
+            return Response({"detail": "A sincronização GitLab está em curso. A checklist não foi alterada; tenta novamente dentro de instantes."}, status=409)
+        try:
+            with transaction.atomic():
+                task = self.get_object()
+                if task.description != original:
+                    return Response({"detail": "A descrição foi alterada entretanto. Atualiza a tarefa e tenta novamente."}, status=409)
+                description = original[:offset] + ("x" if checked else " ") + original[offset + 1:]
+                context = {**self.get_serializer_context(), "checklist_only": True}
+                serializer = self.get_serializer(task, data={"description": description}, partial=True, context=context)
+                # All other bytes, including surrounding whitespace and images, stay intact.
+                serializer.fields["description"].trim_whitespace = False
+                serializer.is_valid(raise_exception=True)
+                task = serializer.save()
+                return Response(self.get_serializer(task).data)
+        finally:
+            sync_lock.release()
 
     @action(detail=True, methods=["post"])
     def complete(self, request, pk=None):
@@ -1182,7 +1239,7 @@ class TaskViewSet(viewsets.ModelViewSet):
 
 
 class NoteViewSet(viewsets.ModelViewSet):
-    queryset = Note.objects.all()
+    queryset = Note.objects.select_related("session", "series").prefetch_related("tags").all()
     serializer_class = NoteSerializer
 
 
@@ -1359,6 +1416,12 @@ class OutlookEventViewSet(viewsets.ReadOnlyModelViewSet):
     """Browse the offline calendar, prepare notes, and claim durable reminder deliveries."""
 
     serializer_class = OutlookEventSerializer
+
+    @action(detail=False, methods=["get"], url_path="automatic-candidates")
+    def automatic_candidates(self, request):
+        """Inspect cached events only; preparing or starting remains an explicit separate action."""
+        events = outlook_sync.automatic_meeting_candidates(request.query_params.get("platform"))
+        return Response(OutlookEventSerializer(events, many=True).data)
 
     def get_queryset(self):
         outlook_sync.require_schema()

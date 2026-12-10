@@ -108,11 +108,20 @@ npm run build --prefix frontend
 
 ## Empacotamento Windows
 
+Define `$Version` antes de gerar o instalador. A mesma versão é gravada nos
+metadados da aplicação, apresentada como `Versão x.x.x` na barra lateral e usada
+no nome do instalador (por exemplo, `Nexus AI Setup 1.2.4.exe`). O override de
+build não altera a versão de desenvolvimento no `package.json`.
+
 ```powershell
-cd backend
-..\.venv\Scripts\pyinstaller.exe --noconfirm notetaker-backend.spec
-cd ..\frontend
-npm run electron:dist
+$Version = "1.2.4"
+Set-Location "C:\Dev\NexusAI\backend"
+..\.venv\Scripts\python.exe -m PyInstaller --noconfirm notetaker-backend.spec
+if ($LASTEXITCODE -ne 0) { throw "Falhou o backend." }
+Set-Location "..\frontend"
+npm run electron:dist -- "--config.extraMetadata.version=$Version"
+if ($LASTEXITCODE -ne 0) { throw "Falhou o instalador." }
+Invoke-Item ".\release"
 ```
 
 O backend é empacotado como pasta para evitar o atraso de extração de executáveis PyInstaller `one-file`.

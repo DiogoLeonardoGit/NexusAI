@@ -6,6 +6,24 @@ import Select from "./Select";
 import { LOCAL_SOURCE_ID } from "./GitLabRepositoryPicker";
 
 const EMPTY_PREFERENCES = {};
+let preferencesRequest;
+
+/** Deduplicate concurrent mounts without caching settings between reads. */
+function loadTaskPreferences() {
+  if (!preferencesRequest) {
+    const request = api("/settings/task_preferences/");
+    preferencesRequest = request;
+    const clear = () => { if (preferencesRequest === request) preferencesRequest = null; };
+    request.then(clear, clear);
+  }
+  return preferencesRequest;
+}
+
+function applyPreferenceUpdate(current, detail) {
+  if (detail.kind === "grouping") return { ...current, groupByLabel: detail.value };
+  if (detail.repositoryId === LOCAL_SOURCE_ID) return { ...current, value: detail.value };
+  return { ...current, repositories: { ...current.repositories, [detail.repositoryId]: detail.value } };
+}
 
 export const DEFAULT_FILTERS = [
   { id: "todo", name: "A fazer", status: "open", owner: "all" },
@@ -46,15 +64,18 @@ export function useTaskPreferences(onError, repositoryId = null) {
   const [revision, setRevision] = useState(0);
   useEffect(() => {
     let active = true;
+    const acknowledged = [];
     setLoading(true); setLoadError("");
-    api("/settings/task_preferences/").then((item) => { if (active) setData({ value: item.value || null, legacy: item.legacy || item.value || null, repositories: item.repositories || {}, groupByLabel: item.group_by_label === true }); })
+    loadTaskPreferences().then((item) => {
+      // Reapply writes acknowledged while this older read was in flight.
+      if (active) setData(acknowledged.reduce(applyPreferenceUpdate, { value: item.value || null, legacy: item.legacy || item.value || null, repositories: item.repositories || {}, groupByLabel: item.group_by_label === true }));
+    })
       .catch((error) => { if (active && error.status !== 404) { setLoadError(error.message); onError(error.message); } })
       .finally(() => { if (active) setLoading(false); });
-    const update = (event) => setData((current) => {
-      if (event.detail.kind === "grouping") return { ...current, groupByLabel: event.detail.value };
-      if (event.detail.repositoryId === LOCAL_SOURCE_ID) return { ...current, value: event.detail.value };
-      return { ...current, repositories: { ...current.repositories, [event.detail.repositoryId]: event.detail.value } };
-    });
+    const update = (event) => {
+      acknowledged.push(event.detail);
+      setData((current) => applyPreferenceUpdate(current, event.detail));
+    };
     window.addEventListener("task-preferences", update);
     return () => { active = false; window.removeEventListener("task-preferences", update); };
   }, [onError, revision]);
@@ -67,6 +88,7 @@ export function useTaskPreferences(onError, repositoryId = null) {
       const settings = { ...next };
       delete settings.defaultView;
       await api("/settings/upsert/", { method: "POST", body: JSON.stringify({ key: `task_preferences_${repositoryId}`, value: settings }) });
+      preferencesRequest = null;
       window.dispatchEvent(new CustomEvent("task-preferences", { detail: { repositoryId, value: settings } })); return true;
     } catch (error) { onError(error.message); return false; }
     finally { pending.current = false; setSaving(false); }
@@ -77,6 +99,7 @@ export function useTaskPreferences(onError, repositoryId = null) {
     pendingGrouping.current = true; setSavingGrouping(true);
     try {
       await api("/settings/upsert/", { method: "POST", body: JSON.stringify({ key: "task_group_by_label", value }) });
+      preferencesRequest = null;
       window.dispatchEvent(new CustomEvent("task-preferences", { detail: { kind: "grouping", value } }));
     } catch (error) { onError(error.message); }
     finally { pendingGrouping.current = false; setSavingGrouping(false); }

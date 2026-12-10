@@ -7,7 +7,8 @@ from django.utils import timezone
 from notetaker.models import AppSetting, AudioChunk
 
 
-def delete_audio_file(chunk: AudioChunk) -> bool:
+def delete_audio_file(chunk: AudioChunk, *, persist=True) -> bool:
+    """Validate and remove audio; callers deleting many chunks may persist in bulk."""
     path = Path(chunk.file_path)
     try:
         path.resolve().relative_to(settings.AUDIO_DIR.resolve())
@@ -16,7 +17,8 @@ def delete_audio_file(chunk: AudioChunk) -> bool:
     path.unlink(missing_ok=True)
     chunk.file_path = ""
     chunk.size_bytes = 0
-    chunk.save(update_fields=["file_path", "size_bytes"])
+    if persist:
+        chunk.save(update_fields=["file_path", "size_bytes"])
     return True
 
 

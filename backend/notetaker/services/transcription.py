@@ -37,6 +37,7 @@ def get_model():
         str(model_path),
         device=settings.WHISPER_DEVICE,
         compute_type=settings.WHISPER_COMPUTE_TYPE,
+        cpu_threads=settings.WHISPER_CPU_THREADS,
     )
 
 
