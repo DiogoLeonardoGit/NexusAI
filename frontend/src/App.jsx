@@ -1525,9 +1525,11 @@ function Meetings({ sessions, refresh, onError, target, onNotice, projects, tags
   </div>;
   return <><OutlookCalendar target={target} onError={onError} onPrepare={async (meeting) => { setMeetingPanel("Notas"); await open(meeting.id); refresh(["sessions"]).catch((error) => onError(error.message)); }}/><div className="meeting-list-filters">{filters}</div><h2>As tuas reuniões</h2><div className="card-list">{sessions.map((session) => {
     const project = projects.find((item) => item.id === session.project);
+    // Scheduled meetings whose calendar end has passed were never recorded.
+    const endedWithoutRecording = session.status === "scheduled" && Date.parse(session.outlook?.ends_at) <= Date.now();
     return <article className="card meeting-card" onClick={() => { setMeetingPanel(session.status === "scheduled" ? "Notas" : "Resumo"); open(session.id); }} key={session.id}>
       <div><h3 className="outlook-event-title"><ActionButton type="button" className="meeting-open">{session.title || "Reunião sem título"}</ActionButton></h3>
-        <p>{formatDateTime(session.started_at)} · <span className={`meeting-session-status is-${session.status}`}>{session.status === "scheduled" ? "Agendada" : session.status === "active" ? "A decorrer" : session.status === "complete" ? "Terminada" : session.status}</span> · {session.language?.toUpperCase() || "A detetar idioma"}{session.series && <> · <span className="meeting-series-label">↻ Recorrente · Série: {session.series_title || "Série sem título"}</span></>}
+        <p>{formatDateTime(session.started_at)} · <span className={`meeting-session-status is-${endedWithoutRecording ? "complete" : session.status}`}>{endedWithoutRecording ? "Terminada, não gravada" : session.status === "scheduled" ? "Agendada" : session.status === "active" ? "A decorrer" : session.status === "complete" ? "Terminada" : session.status}</span> · {session.language?.toUpperCase() || "A detetar idioma"}{session.series && <> · <span className="meeting-series-label">↻ Recorrente · Série: {session.series_title || "Série sem título"}</span></>}
           {project && <> · <a className="meeting-project-link" href={`#project-${project.id}`} onClick={(event) => { event.preventDefault(); event.stopPropagation(); onOpenProject(project.id); }}>{project.name}</a></>}
         </p></div><ProcessingBadge processing={session.processing}/>
     </article>;
