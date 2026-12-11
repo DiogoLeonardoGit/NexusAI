@@ -98,10 +98,11 @@ def normalize_base_url(value):
     return f"https://{hostname}" + (f":{port}" if port and port != 443 else "")
 
 
-def workflow():
+def workflow(config=None):
     """Return optional project-specific label rules; a fresh installation has none."""
     from notetaker.models import AppSetting
-    value = AppSetting.objects.filter(key=WORKFLOW_SETTING).values_list("value", flat=True).first()
+    from .gitlab_repositories import workflow_key
+    value = AppSetting.objects.filter(key=workflow_key(config)).values_list("value", flat=True).first()
     return value if isinstance(value, dict) else {"primary_labels": [], "start_label": ""}
 
 
@@ -167,9 +168,18 @@ def _diagnose_graphql(operation, result, status):
         logging.getLogger(__name__).warning("Could not write GraphQL diagnostics.")
 
 
-def writes_enabled():
-    """Missing or malformed preferences always keep remote writes blocked."""
+def write_setting(config):
+    """Separate repository policies from the legacy integration-wide preference."""
+    return f"{WRITE_SETTING}_{config.pk}"
+
+
+def writes_enabled(config=None):
+    """Use a repository policy, retaining existing permissions until explicitly changed."""
     from notetaker.models import AppSetting
+    key = write_setting(config) if config is not None else f"{WRITE_SETTING}_1"
+    policy = AppSetting.objects.filter(key=key).values_list("value", flat=True).first()
+    if policy is not None:
+        return policy is True
     return AppSetting.objects.filter(key=WRITE_SETTING).values_list("value", flat=True).first() is True
 
 
@@ -250,14 +260,14 @@ class GitLabClient:
                     or (path not in ("/user", project_path) and not re.fullmatch(r"/projects/\d+/labels", path))):
                 raise GitLabError("Consulta de configuração GitLab inválida.")
         else:
-            self.connection.refresh_from_db(fields=["enabled"])
-            if not self.connection.enabled:
+            from .gitlab_sync import check_enabled
+            if not check_enabled(self.connection):
                 raise GitLabDisabled("Sincronização desativada.")
         # GraphQL reads use POST too; only explicit query documents are read-only.
         graphql_read = (graphql and method == "POST" and isinstance(data, dict)
                         and data.get("query", "").lstrip().startswith("query ")
                         and "mutation" not in data["query"])
-        if method != "GET" and not graphql_read and (not self.allow_writes or not writes_enabled()):
+        if method != "GET" and not graphql_read and (not self.allow_writes or not writes_enabled(self.connection)):
             raise GitLabError("Escrita desativada ou pedido de escrita não autorizado.")
         with _credential_lock:
             credential = _token
@@ -384,7 +394,7 @@ class GitLabClient:
         """Recover the latest addition of the optional start-date label."""
         from django.utils import timezone
         from django.utils.dateparse import parse_datetime
-        start_label = workflow().get("start_label", "")
+        start_label = workflow(self.connection).get("start_label", "")
         if not start_label:
             return None
         dates = []
@@ -441,11 +451,12 @@ class GitLabClient:
             raise GitLabCommentUncertain("Envio do comentário sem confirmação. Verifica o GitLab antes de tentar novamente.")
         return {"id": note["id"]}
 
-    def create_task(self, task, project_id, user_id, labels):
+    def create_task(self, task, project_id, user_id, labels, milestone_id=None):
         """Create one explicitly approved issue; labels must be prevalidated by the caller."""
         return self.request(f"/projects/{project_id}/issues", "POST", {
             "title": task.title, "description": description_markdown(task.description),
             "assignee_ids": [user_id] if user_id is not None else [], "labels": ",".join(sorted(labels)),
+            **({"milestone_id": milestone_id} if milestone_id is not None else {}),
         })[0]
 
     def add_spent_time(self, link, duration_seconds):

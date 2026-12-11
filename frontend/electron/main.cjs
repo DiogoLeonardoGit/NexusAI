@@ -1,8 +1,10 @@
 const { app, BrowserWindow, Menu, Notification, Tray, desktopCapturer, dialog, ipcMain, nativeImage, session, powerSaveBlocker, safeStorage, shell } = require("electron");
 const { randomBytes, createHash } = require("crypto");
 const { spawn } = require("child_process");
+const os = require("os");
 const path = require("path");
 const { MeetingDetector } = require("./meeting-detector.cjs");
+const { setupOutlook, readOutlookJson } = require("./outlook.cjs");
 
 const isDev = !app.isPackaged;
 // Keep development shortcuts and taskbar grouping separate from the installed app.
@@ -13,13 +15,29 @@ let mainWindow;
 let tray;
 let captureState = "paused";
 let trayControls = { ready: false, recording: false, listeningEnabled: false, busy: false };
-let trayCapturePermitUntil = 0;
+let captureStartPermitUntil = 0;
+let automaticMeetingMode = "off";
+let scheduledMeetingTimer = null;
+let scheduledMeetingPoll = false;
+let pendingScheduledMeeting = null;
+const offeredScheduledMeetings = new Map();
 const backendProcesses = [];
 const appDisplayName = "Nexus AI";
 const userDataPath = path.join(app.getPath("appData"), appDisplayName);
 let powerSaveBlockerId = null;
 const activeNotifications = new Set();
+const taskReminderNotices = new Map();
 let captureReminder = null;
+let captureStartNotice = null;
+
+/** Retire only the matching automatic-start prompt, including Action Center copies. */
+function dismissCaptureStart(requestId) {
+  if (!captureStartNotice || (requestId && captureStartNotice.requestId !== requestId)) return;
+  const { notification } = captureStartNotice;
+  captureStartNotice = null;
+  notification.close();
+  activeNotifications.delete(notification);
+}
 
 // Retire old prompts, including those already stored in Windows Action Center.
 function dismissCaptureReminder() {
@@ -224,6 +242,12 @@ function startBackend() {
     });
 
     backendProcesses.push(child);
+    if (command.args.includes("--worker") || command.args.includes("process_jobs")) {
+      child.once("spawn", () => {
+        try { os.setPriority(child.pid, os.constants.priority.PRIORITY_BELOW_NORMAL); }
+        catch (error) { console.warn("Unable to lower processing priority:", error.message); }
+      });
+    }
 
     child.stdout.on("data", (data) => {
       console.log(`[backend stdout] ${data.toString()}`);
@@ -296,7 +320,7 @@ function sendTrayCommand(action) {
   if (action === "start-meeting") {
     if (trayControls.recording) return;
     // One native activation is allowed after pending microphone uploads finish.
-    trayCapturePermitUntil = Date.now() + 120000;
+    captureStartPermitUntil = Date.now() + 120000;
     showMainWindow();
   } else if (action === "stop-meeting") {
     if (!trayControls.recording) return;
@@ -347,22 +371,135 @@ app.whenReady().then(() => {
   startBackend();
   createWindow();
   createTray();
+  setupOutlook({ app, ipcMain, safeStorage, shell, Notification, getWindow: () => mainWindow,
+    localApi: async (route, method = "GET", body) => {
+      const response = await fetch(apiBase + route, {
+        method, redirect: "error", signal: AbortSignal.timeout(30000),
+        headers: { Accept: "application/json", "X-Local-Token": apiToken, "Content-Type": "application/json" },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+      const source = `Serviço local Outlook ${route}`;
+      const result = await readOutlookJson(response, source);
+      if (!response.ok) {
+        const detail = typeof result === "string" ? result : typeof result?.detail === "string" ? result.detail : Array.isArray(result) ? result.filter((item) => typeof item === "string").join(" ") : "Não foi possível atualizar a integração Outlook no serviço local.";
+        throw new Error(`${source} (HTTP ${response.status}): ${detail}`);
+      }
+      return result;
+    },
+  });
 });
 
-ipcMain.handle("config:get", () => ({ apiBase, apiToken }));
+ipcMain.handle("config:get", () => ({ apiBase, apiToken, version: app.getVersion() }));
+/** Read the existing local calendar/session API without exposing its token. */
+async function meetingCalendarRequest(route) {
+  const response = await fetch(apiBase + route, {
+    redirect: "error", signal: AbortSignal.timeout(10000),
+    headers: { Accept: "application/json", "X-Local-Token": apiToken },
+  });
+  const result = await readOutlookJson(response, "Calendário de reuniões automáticas");
+  if (!response.ok) throw new Error(result?.detail || "Não foi possível consultar o calendário de reuniões.");
+  return result;
+}
+
+/** Restrict scheduled capture to timed, available occurrences currently in progress. */
+function availableScheduledMeeting(event, now = Date.now()) {
+  return event && !event.all_day && !event.cancelled && event.available !== false &&
+    event.details?.response !== "declined" && Date.parse(event.starts_at) <= now && now < Date.parse(event.ends_at);
+}
+
+/** Offer each occurrence once, near its start, without interrupting another capture. */
+async function pollScheduledMeetings() {
+  if (automaticMeetingMode !== "scheduled" || scheduledMeetingPoll || !mainWindow || mainWindow.isDestroyed() ||
+      mainWindow.webContents.isLoading() || !trayControls.ready || trayControls.busy || trayControls.recording) return;
+  const now = Date.now();
+  if (pendingScheduledMeeting && pendingScheduledMeeting.expiresAt > now) return;
+  pendingScheduledMeeting = null;
+  scheduledMeetingPoll = true;
+  try {
+    const config = await meetingCalendarRequest("/outlook/");
+    if (!config.enabled) return;
+    const query = new URLSearchParams({ start: new Date(now - 60000).toISOString(), end: new Date(now + 1).toISOString() });
+    const events = await meetingCalendarRequest(`/outlook/events/?${query}`);
+    if (!Array.isArray(events)) throw new Error("Lista de reuniões agendadas inválida.");
+    for (const [key, endsAt] of offeredScheduledMeetings) if (endsAt < now) offeredScheduledMeetings.delete(key);
+    const candidates = events.filter((event) => availableScheduledMeeting(event, now) && Date.parse(event.starts_at) >= now - 60000)
+      .sort((a, b) => Date.parse(a.starts_at) - Date.parse(b.starts_at) || a.id - b.id);
+    for (const event of candidates) {
+      const key = `${event.id}:${event.starts_at}`;
+      if (offeredScheduledMeetings.has(key)) continue;
+      if (event.session) {
+        const session = await meetingCalendarRequest(`/sessions/${event.session}/`);
+        if (session.status !== "scheduled") continue;
+      }
+      if (automaticMeetingMode !== "scheduled" || trayControls.busy || trayControls.recording || mainWindow.isDestroyed()) return;
+      const offer = { event, requestId: randomBytes(16).toString("hex"), expiresAt: Date.now() + 120000, authorized: false };
+      offeredScheduledMeetings.set(key, Date.parse(event.ends_at));
+      pendingScheduledMeeting = offer;
+      mainWindow.webContents.send("meeting:scheduled", { event, requestId: offer.requestId });
+      break;
+    }
+  } finally { scheduledMeetingPoll = false; }
+}
+
+/** Apply one automatic-start mode and keep scheduled polling independent of window focus. */
+ipcMain.handle("meeting:automatic:set-mode", (event, mode) => {
+  if (event.sender !== mainWindow?.webContents || !["off", "scheduled", "detected"].includes(mode)) throw new Error("Pedido inválido.");
+  if (mode !== automaticMeetingMode) {
+    automaticMeetingMode = mode;
+    pendingScheduledMeeting = null;
+    clearInterval(scheduledMeetingTimer);
+    scheduledMeetingTimer = null;
+    if (mode === "scheduled") {
+      const poll = () => pollScheduledMeetings().catch((error) => console.error("[scheduled meetings]", error.message));
+      scheduledMeetingTimer = setInterval(poll, 15000);
+      poll();
+    }
+  }
+  return meetingDetector.setEnabled(mode === "detected");
+});
+
+/** Authorize only an occurrence offered by the main process, rechecking live calendar state. */
+ipcMain.handle("meeting:scheduled:authorize", async (event, requestId) => {
+  const pending = pendingScheduledMeeting;
+  if (event.sender !== mainWindow?.webContents || automaticMeetingMode !== "scheduled" || !pending ||
+      pending.requestId !== requestId || pending.authorized || pending.expiresAt <= Date.now() || trayControls.recording) throw new Error("O início agendado já não está disponível.");
+  const config = await meetingCalendarRequest("/outlook/");
+  const calendarEvent = await meetingCalendarRequest(`/outlook/events/${pending.event.id}/`);
+  if (!config.enabled || !availableScheduledMeeting(calendarEvent) || calendarEvent.starts_at !== pending.event.starts_at) throw new Error("Esta reunião já não está disponível para iniciar automaticamente.");
+  if (calendarEvent.session) {
+    const session = await meetingCalendarRequest(`/sessions/${calendarEvent.session}/`);
+    if (session.status !== "scheduled") throw new Error("Esta reunião já foi iniciada.");
+  }
+  if (automaticMeetingMode !== "scheduled" || pendingScheduledMeeting !== pending || pending.expiresAt <= Date.now() || trayControls.recording) throw new Error("O início agendado foi cancelado.");
+  pending.authorized = true;
+});
+
+/** Revoke the matching scheduled offer when its prompt is cancelled or dismissed. */
+ipcMain.handle("meeting:scheduled:dismiss", (event, requestId) => {
+  if (event.sender !== mainWindow?.webContents) throw new Error("Pedido inválido.");
+  if (pendingScheduledMeeting?.requestId === requestId) pendingScheduledMeeting = null;
+});
+
 ipcMain.handle("meeting:detection:set", (event, enabled) => {
   if (event.sender !== mainWindow?.webContents || typeof enabled !== "boolean") throw new Error("Pedido inválido.");
   return meetingDetector.setEnabled(enabled);
 });
-// Grant activation only after a detected call or an unconsumed native tray click.
+// Preserve one explicit button start while active-listening uploads finish.
+ipcMain.handle("meeting:capture:authorize", (event) => {
+  if (event.sender !== mainWindow?.webContents) throw new Error("Pedido inválido.");
+  captureStartPermitUntil = Date.now() + 120000;
+});
+// Grant activation after a detected call, an explicit start or an authorized calendar occurrence.
 // No renderer-supplied JavaScript crosses this bridge.
 ipcMain.handle("meeting:capture:activate", async (event) => {
   const detectedCall = meetingDetector.enabled && meetingDetector.state.calls.length && !meetingDetector.state.error;
-  const trayStart = Date.now() < trayCapturePermitUntil;
-  if (event.sender !== mainWindow?.webContents || (!detectedCall && !trayStart)) {
+  const explicitStart = Date.now() < captureStartPermitUntil;
+  const scheduledStart = automaticMeetingMode === "scheduled" && pendingScheduledMeeting?.authorized && pendingScheduledMeeting.expiresAt > Date.now() && Date.parse(pendingScheduledMeeting.event.ends_at) > Date.now();
+  if (event.sender !== mainWindow?.webContents || (!detectedCall && !explicitStart && !scheduledStart)) {
     throw new Error("Não existe um início de reunião autorizado. Usa Iniciar reunião para tentar novamente.");
   }
-  trayCapturePermitUntil = 0;
+  captureStartPermitUntil = 0;
+  if (scheduledStart) pendingScheduledMeeting = null;
   await mainWindow.webContents.executeJavaScript("window.dispatchEvent(new Event('notetaker:request-display-media')); void 0;", true);
 });
 
@@ -382,6 +519,13 @@ function readGitLabToken() {
     return { token: "", base_url: "" };
   }
 }
+
+// Only a masked hint crosses IPC; the saved token remains in the main process.
+ipcMain.handle("gitlab:token-preview", (event) => {
+  if (event.sender !== mainWindow?.webContents) throw new Error("Pedido de credencial inválido.");
+  const { token } = readGitLabToken();
+  return token.length > 6 ? `${token.slice(0, 3)}****${token.slice(-3)}` : token ? "****" : "";
+});
 
 ipcMain.handle("gitlab:token", async (event, value) => {
   if (event.sender !== mainWindow?.webContents || typeof value !== "string" || value.length > 4096 || /[\r\n]/.test(value)) {
@@ -419,23 +563,69 @@ ipcMain.handle("notification:capture:dismiss", (event) => {
   dismissCaptureReminder();
   return true;
 });
-ipcMain.handle("notification:show", (event, payload) => {
+ipcMain.handle("notification:capture-start:dismiss", (event, requestId) => {
+  if (event.sender !== mainWindow?.webContents || typeof requestId !== "string") return false;
+  dismissCaptureStart(requestId);
+  return true;
+});
+/** Use authenticated loopback requests for native reminder actions while the window is minimized. */
+async function reminderRequest(id, action = "") {
+  if (!Number.isSafeInteger(id) || id < 1) throw new Error("Lembrete inválido.");
+  const response = await fetch(`${apiBase}/reminders/${id}/${action ? `${action}/` : ""}`, {
+    method: action ? "POST" : "GET", redirect: "error", signal: AbortSignal.timeout(15000),
+    headers: { "X-Local-Token": apiToken, Accept: "application/json" },
+  });
+  const result = await readOutlookJson(response, "Serviço local de lembretes");
+  if (!response.ok) throw new Error(typeof result?.detail === "string" ? result.detail : "Não foi possível atualizar o lembrete.");
+  return result;
+}
+
+ipcMain.handle("notification:show", async (event, payload) => {
   if (event.sender !== mainWindow?.webContents) return false;
   if (!Notification.isSupported()) return false;
   const isCaptureReminder = payload.target?.kind === "capture-reminder";
+  const isCaptureStart = payload.target?.kind === "capture-start" && typeof payload.target.request_id === "string";
+  const reminderId = payload.target?.reminder_id;
+  const isTaskReminder = payload.target?.kind === "task" && Number.isSafeInteger(reminderId);
+  let recurring = false;
+  if (isTaskReminder) {
+    const reminder = await reminderRequest(reminderId);
+    // Superseded, cancelled and silenced claims need neither a notification nor another delivery attempt.
+    if (reminder.task !== payload.target.object_id || reminder.silenced_at || reminder.status === "cancelled" || ["done", "cancelled"].includes(reminder.task_status) || reminder.notified_at !== payload.target.claimed_at) return { skipped: true };
+    recurring = reminder.repeat_interval_minutes > 0;
+  }
   if (isCaptureReminder) dismissCaptureReminder();
+  if (isCaptureStart) dismissCaptureStart();
   const notification = new Notification({
     title: payload.title, body: payload.body,
     ...(isCaptureReminder ? {
       actions: [{ type: "button", text: "Sim" }, { type: "button", text: "Não" }],
-    } : {}),
+    } : isCaptureStart ? { actions: [{ type: "button", text: "Cancelar gravação" }] }
+      : recurring ? { actions: [{ type: "button", text: "Silenciar lembrete" }] } : {}),
   });
   if (isCaptureReminder) captureReminder = notification;
+  if (isCaptureStart) captureStartNotice = { notification, requestId: payload.target.request_id };
   // Retain each notification until Windows dismisses it or delivers its click.
   activeNotifications.add(notification);
-  const release = () => activeNotifications.delete(notification);
+  if (isTaskReminder) {
+    if (!taskReminderNotices.has(reminderId)) taskReminderNotices.set(reminderId, new Set());
+    taskReminderNotices.get(reminderId).add(notification);
+  }
+  const release = () => {
+    activeNotifications.delete(notification);
+    const notices = taskReminderNotices.get(reminderId);
+    notices?.delete(notification);
+    if (notices && !notices.size) taskReminderNotices.delete(reminderId);
+  };
   notification.on("close", release);
   notification.on("failed", release);
+  if (isCaptureStart) notification.on("action", (details) => {
+    if (details.actionIndex !== 0 || captureStartNotice?.notification !== notification) return;
+    dismissCaptureStart(payload.target.request_id);
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("notification:action", {
+      ...payload.target, action: "cancel",
+    });
+  });
   if (isCaptureReminder) notification.on("action", (details) => {
     // Only the latest prompt can affect the current recording.
     if (captureReminder !== notification || ![0, 1].includes(details.actionIndex)) return;
@@ -446,6 +636,16 @@ ipcMain.handle("notification:show", (event, payload) => {
       });
     }
   });
+  if (recurring) notification.on("action", async (details) => {
+    if (details.actionIndex !== 0) return;
+    try {
+      await reminderRequest(reminderId, "silence");
+      for (const notice of [...(taskReminderNotices.get(reminderId) || [])]) notice.close();
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("notification:action", { kind: "task-reminder", reminder_id: reminderId });
+    } catch (failure) {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("notification:action", { kind: "task-reminder", error: failure.message });
+    }
+  });
   notification.on("click", () => {
     release();
     if (!mainWindow || mainWindow.isDestroyed()) return;
@@ -454,8 +654,15 @@ ipcMain.handle("notification:show", (event, payload) => {
     mainWindow.focus();
     mainWindow.webContents.send("notification:open", payload.target || {});
   });
-  notification.show();
-  return true;
+  if (!isTaskReminder) { notification.show(); return true; }
+  // A failed native delivery releases its durable reservation in the renderer for retry.
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { notification.close(); release(); resolve(false); }, 10000);
+    notification.once("show", () => { clearTimeout(timer); resolve(true); });
+    notification.once("failed", () => { clearTimeout(timer); resolve(false); });
+    try { notification.show(); }
+    catch (failure) { clearTimeout(timer); release(); reject(failure); }
+  });
 });
 ipcMain.handle("export:pdf", async (_event, { defaultPath }) => {
   const suggestedPath = defaultPath
@@ -492,7 +699,7 @@ ipcMain.on("tray:state", (event, state) => {
   if (event.sender !== mainWindow?.webContents || !state ||
       ["recording", "listeningEnabled", "busy"].some((key) => typeof state[key] !== "boolean")) return;
   trayControls = { ready: true, recording: state.recording, listeningEnabled: state.listeningEnabled, busy: state.busy };
-  if (!state.busy) trayCapturePermitUntil = 0;
+  if (!state.busy) captureStartPermitUntil = 0;
   tray?.rebuild();
 });
 
@@ -507,6 +714,7 @@ ipcMain.handle("login:set", (_event, enabled) => {
 
 app.on("before-quit", () => {
   app.isQuitting = true;
+  clearInterval(scheduledMeetingTimer);
   dismissCaptureReminder();
   meetingDetector.setEnabled(false);
   backendProcesses.forEach((process) => process.kill());

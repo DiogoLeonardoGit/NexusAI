@@ -108,11 +108,20 @@ npm run build --prefix frontend
 
 ## Empacotamento Windows
 
+Define `$Version` antes de gerar o instalador. A mesma versão é gravada nos
+metadados da aplicação, apresentada como `Versão x.x.x` na barra lateral e usada
+no nome do instalador (por exemplo, `Nexus AI Setup 1.2.4.exe`). O override de
+build não altera a versão de desenvolvimento no `package.json`.
+
 ```powershell
-cd backend
-..\.venv\Scripts\pyinstaller.exe --noconfirm notetaker-backend.spec
-cd ..\frontend
-npm run electron:dist
+$Version = "1.2.4"
+Set-Location "C:\Dev\NexusAI\backend"
+..\.venv\Scripts\python.exe -m PyInstaller --noconfirm notetaker-backend.spec
+if ($LASTEXITCODE -ne 0) { throw "Falhou o backend." }
+Set-Location "..\frontend"
+npm run electron:dist -- "--config.extraMetadata.version=$Version"
+if ($LASTEXITCODE -ne 0) { throw "Falhou o instalador." }
+Invoke-Item ".\release"
 ```
 
 O backend é empacotado como pasta para evitar o atraso de extração de executáveis PyInstaller `one-file`.
@@ -140,15 +149,32 @@ fecha após guardar ou cancelar. Projetos e Hoje conservam os seus formulários 
 As prioridades antigas são convertidas em etiquetas P1/P2/P3; novas tarefas não têm
 um campo separado de prioridade. Os separadores antigos tornam-se vistas de etiquetas,
 mantendo as associações e o estado recolhido. Uma tarefa pode aparecer em várias vistas.
-Em `Gerir vistas por etiqueta`, escolhe uma etiqueta existente ou cria uma nova.
-Remover uma vista preserva a etiqueta e as tarefas. O nome é gerido no catálogo de etiquetas.
-Lista e Quadro usam os filtros existentes. Arrastar entre colunas troca apenas a etiqueta
-da origem e do destino, preservando outras etiquetas. A coluna Concluídas fecha a tarefa;
-arrastar daí para uma coluna de etiqueta reabre-a. Os filtros continuam a limitar o quadro,
-incluindo a coluna Concluídas. Pesquisa e ordenação mantêm o comportamento existente.
+Em **Tarefas → Filtros e configurações → Vistas e filtros de tarefas**,
+podes criar, renomear, ordenar e remover qualquer vista ou botão de filtro, incluindo
+Sem etiqueta de vista e Concluídas. Cada vista define estado, responsável e tags a incluir
+ou excluir; as exclusões globais aplicam-se a todas as listas. Remover uma vista preserva
+as etiquetas e tarefas. As configurações usam a tabela de preferências existente.
+O estado definido na coluna prevalece sobre o filtro rápido de tarefas abertas:
+Concluídas continua a mostrar tarefas concluídas ao escolher A fazer ou Minhas tarefas.
+Pesquisa, responsável e etiquetas continuam a limitar os resultados.
+Arrastar entre colunas altera apenas as etiquetas representadas e aplica os critérios
+de etiquetas e estado do destino. Mudar de responsável requer a edição da tarefa.
+**Etiquetas predefinidas para novas tarefas** permite escolher várias etiquetas,
+acrescentadas às novas tarefas manuais e extraídas sem substituir as escolhidas na criação.
+A antiga configuração de destino é ignorada. Issues importados mantêm as etiquetas GitLab.
+Todos os formulários de criação de tarefas permitem escolher etiquetas, milestone,
+data limite e lembrete. A milestone usa o catálogo GitLab e fica guardada localmente
+até à publicação da tarefa; o prazo e o lembrete ficam disponíveis logo na criação.
+O calendário de data/hora e os seletores usam componentes React com o tema da aplicação.
+As etiquetas são removidas pelo × verde no próprio badge do seletor, sem listas duplicadas.
+Os painéis de filtros e configurações só recolhem ao clicar novamente no respetivo botão.
 
 Hoje agrupa tarefas pendentes em atrasadas, hoje, próximos sete dias e sem prazo, usando
-a data local do computador. Tarefas posteriores continuam disponíveis em Tarefas.
+a data local do computador, e mostra reuniões Outlook em curso e dos próximos sete dias,
+com acesso à preparação e às notas. O calendário e a lista de próximas reuniões podem
+ser recolhidos pelo respetivo botão, conservando a preferência localmente.
+Tarefas posteriores continuam disponíveis em Tarefas.
+Os lembretes também permitem avisos 2, 3 e 5 dias ou uma semana antes do prazo.
 A evidência de uma tarefa abre o trecho da transcrição. O clique numa notificação do Windows
 restaura e foca a janela, abrindo a tarefa ou reunião; destinos indisponíveis apresentam um erro.
 
@@ -304,9 +330,20 @@ Tarefas existentes ou importadas sem reunião permanecem na aba **Tarefas**, ond
 ser associadas a uma reunião. O campo antigo de projeto direto permanece na base por
 compatibilidade, sem efeito funcional; não são feitas associações automáticas.
 
-No modo **Quadro**, cada cartão apresenta apenas o título da tarefa e pode ser arrastado
-pelo próprio cartão entre as colunas. A caixa de seleção aparece apenas com **Selecionar
-tarefas** ativo. Os detalhes e as ações individuais continuam disponíveis no modo **Lista**.
+No modo **Quadro**, cada cartão apresenta título, etiquetas, estimativa, prazo e milestone,
+quando definidos, e pode ser arrastado entre colunas. Clicar abre um único detalhe à direita,
+mesmo que a tarefa apareça em várias colunas. As colunas podem ser redimensionadas pela
+margem direita (ou pelas setas do teclado com o separador focado); a largura é guardada.
+A barra de scroll horizontal permanece acessível no fundo da janela.
+A caixa de seleção aparece apenas com **Selecionar tarefas** ativo.
+
+As descrições têm uma zona para arrastar imagens, colar com Ctrl+V ou usar **Anexar imagens**,
+com indicação dos anexos e opção de os retirar do rascunho. Aceitam PNG, JPEG, GIF e WebP até
+15 MB na criação e edição. São guardadas localmente em `data/task-images/`; ao publicar
+uma tarefa ou guardar a descrição de um issue ligado, são enviadas para o respetivo projeto
+GitLab com a escrita ativa. Uploads confirmados são reutilizados e uploads sem confirmação
+não são repetidos automaticamente. HTML permitido, como `strong`, `a` e `s`, é apresentado
+com formatação; elementos e atributos executáveis são descartados.
 
 Nas listas de Tarefas, Projetos e Reuniões, **Selecionar tarefas**, à direita de **Ordenar
 por**, abre um popup e ativa caixas de seleção separadas do controlo de concluir/reabrir.
@@ -314,8 +351,10 @@ O popup reúne as ações em grupo; fechar com um clique fora ou Escape preserva
 **Terminar seleção** limpa-a e desativa as caixas. **Selecionar todas as filtradas** inclui as
 tarefas das vistas recolhidas e conta cada tarefa uma vez, mesmo quando surge em várias
 vistas por etiqueta. Tarefas que deixam de corresponder aos filtros saem da seleção.
-**Adicionar labels** mantém as etiquetas existentes e só apresenta etiquetas compatíveis
-com todas as tarefas selecionadas. **Fechar selecionadas** pede confirmação e aplica as
+**Adicionar labels** mantém as etiquetas existentes e usa as etiquetas compatíveis
+com todas as tarefas selecionadas. **Remover labels** retira apenas as etiquetas escolhidas,
+sem eliminar o catálogo. O botão **×** permite retirar uma etiqueta diretamente da tarefa.
+**Fechar selecionadas** pede confirmação e aplica as
 mesmas regras de fecho individual, ignorando as já concluídas. A operação é atómica:
 se uma tarefa não permitir a ação, nenhuma é alterada. Os updates GitLab ficam pendentes.
 
@@ -325,9 +364,8 @@ de tempo; as tarefas GitLab são apenas ocultadas nesta app, sem alterações no
 A operação é atómica: se uma tarefa já não estiver disponível ou ocorrer um erro,
 nenhuma é eliminada ou ocultada. Após sucesso, a lista é atualizada e a seleção é limpa.
 
-Arrasta os cabeçalhos dos separadores por etiqueta para reorganizar a ordem, guardada
-localmente e partilhada entre Lista e Quadro. Novas vistas surgem depois das existentes;
-Sem etiqueta de vista e Concluídas mantêm as suas posições. Arrastar um separador não
+Arrasta os cabeçalhos de qualquer separador para reorganizar a ordem, guardada
+localmente e partilhada entre Lista e Quadro. Arrastar um separador não
 altera etiquetas das tarefas. Para associar uma tarefa a um projeto, escolhe uma reunião
 desse projeto no menu **Organizar → Reunião e etiquetas** da tarefa.
 

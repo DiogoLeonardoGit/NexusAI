@@ -2,6 +2,7 @@
 
 import logging
 import threading
+from copy import copy
 
 from django.db import close_old_connections, transaction
 from django.db.models import Q
@@ -32,7 +33,7 @@ def publish_key(task_id):
     return f"gitlab_publish_task_{task_id}"
 
 
-def publish_task(task):
+def publish_task(task, repository_id=None):
     """Publish a local task once, validating the live catalogue before any POST.
 
     The reservation survives crashes and uncertain responses. It deliberately
@@ -47,8 +48,9 @@ def publish_task(task):
             raise ValidationError({"detail": "Só podes enviar tarefas abertas."})
         if task.owner == Task.Owner.OTHER and task.gitlab_assignee_id is None:
             raise ValidationError({"detail": "Escolhe um utilizador GitLab para atribuir este ticket. Um nome escrito fica apenas na app."})
-        config = connection()
-        if not config.enabled or not gitlab.writes_enabled() or not gitlab.has_token():
+        from .gitlab_repositories import destination
+        config = destination(task, repository_id)
+        if not check_enabled(config) or not gitlab.writes_enabled(config) or not gitlab.has_token():
             raise ValidationError({"detail": "Ativa a sincronização e a escrita e configura o token GitLab."})
         client = gitlab.GitLabClient(config, allow_writes=True)
         user = client.get("/user")
@@ -65,14 +67,26 @@ def publish_task(task):
         missing = sorted(names - set(available))
         if missing:
             raise ValidationError({"detail": "Estas labels não existem no GitLab: " + ", ".join(missing)})
-        primary_labels = set(gitlab.workflow().get("primary_labels", []))
+        primary_labels = set(gitlab.workflow(config).get("primary_labels", []))
         if primary_labels and not names & primary_labels:
             raise ValidationError({"detail": "Escolhe pelo menos uma etiqueta principal configurada: " + ", ".join(sorted(primary_labels))})
         if any("," in name for name in names):
             raise ValidationError({"detail": "A API GitLab não permite enviar labels com vírgulas."})
+        from .task_images import publish_description_images
+        # Revalidate locally planned milestones against the destination before publishing.
+        planning = AppSetting.objects.filter(key=f"task_milestone_{task.pk}").values_list("value", flat=True).first()
+        if planning:
+            if planning["base_url"].rstrip("/") != config.base_url.rstrip("/") or planning["project_id"] != config.project_id:
+                raise ValidationError({"detail": "Volta a escolher a milestone para o projeto GitLab atual."})
+            if not any(item["id"] == planning["id"] for item in client.milestones(config.project_id)):
+                raise ValidationError({"detail": "A milestone escolhida já não está disponível no GitLab."})
+        description = publish_description_images(task.description, client, config.project_id)
+        if description != task.description:
+            task.description = description
+            task.save(update_fields=["description"])
         reservation = AppSetting.objects.create(key=publish_key(task.pk), value={"state": "sending", "project_id": config.project_id})
         try:
-            issue = client.create_task(task, config.project_id, assignee_id, names)
+            issue = client.create_task(task, config.project_id, assignee_id, names, **({"milestone_id": planning["id"]} if planning else {}))
         except gitlab.GitLabCreateUncertain:
             reservation.value = {"state": "uncertain", "project_id": config.project_id}
             reservation.save(update_fields=["value"])
@@ -89,6 +103,7 @@ def publish_task(task):
                                       snapshot=state_of(issue), remote_updated_at=parse_datetime(issue.get("updated_at") or ""))
             task.refresh_from_db()
             queue_task(task)
+            AppSetting.objects.filter(key=f"task_milestone_{task.pk}").delete()
             reservation.delete()
         return task
 
@@ -168,12 +183,13 @@ def queue_task(task):
         link = task.gitlab
     except GitLabTask.DoesNotExist:
         return
-    if not link.active or link.hidden:
+    from .gitlab_repositories import is_detached
+    if (not link.active and not is_detached(link.connection)) or link.hidden:
         raise ValidationError({"detail": "Esta tarefa já não está disponível para sincronização."})
     retain_local_start_date(link)
     current = local_state(task)
     # Stamp the local label change now, so offline delivery retains its actual date.
-    start_label = gitlab.workflow().get("start_label", "")
+    start_label = gitlab.workflow(link.connection).get("start_label", "")
     if start_label and start_label in current["labels"] and start_label not in link.snapshot.get("labels", []) and not current["start_date"]:
         current["start_date"] = timezone.localdate().isoformat()
     link.snapshot["start_date"] = current["start_date"]
@@ -192,7 +208,7 @@ def assignee_ids(people):
     return sorted(person["id"] for person in (people or []))
 
 
-def merge_states(baseline, pending, remote, existing_conflicts=None):
+def merge_states(baseline, pending, remote, existing_conflicts=None, config=None):
     """Merge independent fields and label deltas; report competing scalar edits."""
     result, remaining, conflicts = dict(remote), {}, {}
     if any("start_date" in values or "_local_start_date" in values
@@ -224,7 +240,7 @@ def merge_states(baseline, pending, remote, existing_conflicts=None):
     # Closing locally also removes progress labels added remotely before delivery.
     # Restrict this rule to a pending close; imported closed history stays unchanged.
     if pending.get("state") == "closed":
-        result["labels"] = sorted(set(result["labels"]) - set(gitlab.workflow().get("primary_labels", [])))
+        result["labels"] = sorted(set(result["labels"]) - set(gitlab.workflow(config).get("primary_labels", [])))
         if result["labels"] != remote.get("labels", []):
             remaining["labels"] = result["labels"]
         else:
@@ -285,11 +301,11 @@ def sync_labels(config, client):
 
 def check_enabled(config):
     """Re-read the switch between requests and before any remote write."""
-    config.refresh_from_db(fields=["enabled"])
-    return config.enabled
+    from .gitlab_repositories import is_detached
+    return GitLabConnection.objects.filter(pk=1, enabled=True, base_url=config.base_url).exists() and not is_detached(config)
 
 
-def synchronize(*, send_updates=None):
+def _synchronize_connection(*, send_updates=None, config=None):
     """Reconcile linked tasks automatically when the user permits remote writes.
 
     Local task creation stays exclusively in publish_task, never in this worker.
@@ -297,12 +313,12 @@ def synchronize(*, send_updates=None):
     if not sync_lock.acquire(blocking=False):
         return {"busy": True}
     try:
-        config = connection()
-        if not config.enabled:
+        config = config or connection()
+        if not check_enabled(config):
             return {"disabled": True}
         if send_updates is None:
-            send_updates = gitlab.writes_enabled()
-        if send_updates and not gitlab.writes_enabled():
+            send_updates = gitlab.writes_enabled(config)
+        if send_updates and not gitlab.writes_enabled(config):
             raise ValidationError({"detail": "Ativa o modo de escrita nas definições GitLab."})
         client = gitlab.GitLabClient(config, allow_writes=send_updates)
         started_at = timezone.now()
@@ -330,6 +346,24 @@ def synchronize(*, send_updates=None):
                     if name not in labels:
                         labels[name] = Tag.objects.get_or_create(name=name)[0].pk
                 remote = remote_state(issue, link, client)
+                # Fetch label history before opening a SQLite write transaction.
+                # Preview the same merge on a copy, preserving the saved outbox.
+                history_date = None
+                preview = copy(link) if link else GitLabTask(
+                    task=Task(), connection=config, project_id=config.project_id, issue_iid=issue["iid"])
+                retain_local_start_date(preview)
+                if not preview.hidden:
+                    if "due_date" not in preview.snapshot:
+                        preview.snapshot["due_date"] = remote["due_date"]
+                        if preview.task.due_at:
+                            local_due = timezone.localtime(preview.task.due_at).date().isoformat()
+                            if local_due != remote["due_date"]:
+                                preview.pending.setdefault("due_date", local_due)
+                    preview_merged, preview_pending, preview_conflicts = merge_states(
+                        preview.snapshot, preview.pending, remote, preview.conflicts, config)
+                    start_label = gitlab.workflow(config).get("start_label", "")
+                    if start_label and start_label in preview_merged["labels"] and not preview_merged.get("start_date") and "start_date" not in preview_pending:
+                        history_date = client.ongoing_date(preview)
                 with transaction.atomic():
                     if link is None:
                         task = Task.objects.create(title=issue["title"], creation_source=Task.CreationSource.GITLAB)
@@ -342,16 +376,9 @@ def synchronize(*, send_updates=None):
                         imported += 1
                     seen.add(link.pk)
                     link.active = True
-                    retain_local_start_date(link)
+                    link.snapshot, link.pending, link.conflicts = preview.snapshot, preview.pending, preview.conflicts
                     if not link.hidden:
-                        # Seed the new baseline without discarding existing app deadlines.
-                        if "due_date" not in link.snapshot:
-                            link.snapshot["due_date"] = remote["due_date"]
-                            if link.task.due_at:
-                                local_due = timezone.localtime(link.task.due_at).date().isoformat()
-                                if local_due != remote["due_date"]:
-                                    link.pending.setdefault("due_date", local_due)
-                        merged, link.pending, link.conflicts = merge_states(link.snapshot, link.pending, remote, link.conflicts)
+                        merged, link.pending, link.conflicts = preview_merged, preview_pending, preview_conflicts
                         for name in merged["labels"]:
                             if name not in labels:
                                 labels[name] = Tag.objects.get_or_create(name=name)[0].pk
@@ -360,12 +387,8 @@ def synchronize(*, send_updates=None):
                         if closed and merged["state"] == "closed" and "state" not in link.pending:
                             link.task.completed_at = closed
                             link.task.save(update_fields=["completed_at"])
-                        # Recover history only for pre-existing labels with no start date.
-                        start_label = gitlab.workflow().get("start_label", "")
-                        if start_label and start_label in merged["labels"] and not merged.get("start_date") and "start_date" not in link.pending:
-                            date = client.ongoing_date(link)
-                            if date:
-                                remote["start_date"] = date
+                        if history_date:
+                            remote["start_date"] = history_date
                     link.snapshot = remote
                     link.remote_updated_at = parse_datetime(issue.get("updated_at") or "")
                     link.error = ""
@@ -394,7 +417,7 @@ def synchronize(*, send_updates=None):
             ) if failed else ""
             config.save(update_fields=["last_sync_at", "error"])
             links = GitLabTask.objects.filter(connection=config)
-            return {"imported": imported, "updated": len(seen), "read_only": not gitlab.writes_enabled(),
+            return {"imported": imported, "updated": len(seen), "read_only": not gitlab.writes_enabled(config),
                     "sent": sent, "failed": failed, "pending": pending_links(config).count(),
                     "time_entries_sent": TaskTimeEntry.objects.filter(task__gitlab__connection=config,
                         sync_state=TaskTimeEntry.SyncState.SENT, synced_at__gte=started_at).count(),
@@ -405,6 +428,34 @@ def synchronize(*, send_updates=None):
             config.error = str(exc)
             config.save(update_fields=["error"])
             raise
+    finally:
+        sync_lock.release()
+
+
+def synchronize(*, send_updates=None, repository_id=None):
+    """Sync each repository independently; a failed project cannot cancel successful imports."""
+    from .gitlab_repositories import repositories, repository
+    if not sync_lock.acquire(blocking=False):
+        return {"busy": True}
+    try:
+        primary = connection()
+        if not primary.enabled:
+            return {"disabled": True}
+        configs = [repository(repository_id)] if repository_id is not None else list(repositories())
+        if not configs:
+            return {"disabled": True}
+        if len(configs) == 1:
+            return _synchronize_connection(send_updates=send_updates, config=configs[0])
+        results = []
+        for config in configs:
+            try:
+                result = _synchronize_connection(send_updates=send_updates, config=config)
+            except gitlab.GitLabError as exc:
+                result = {"error": str(exc), "failed": 1}
+            results.append({"repository_id": config.pk, "project_path": config.project_path, **result})
+        totals = {key: sum(item.get(key, 0) for item in results) for key in
+                  ("imported", "updated", "sent", "failed", "pending", "time_entries_sent", "conflicts")}
+        return {**totals, "read_only": all(not gitlab.writes_enabled(config) for config in configs), "repositories": results}
     finally:
         sync_lock.release()
 
@@ -429,7 +480,7 @@ def push_pending(link, config, client, labels):
     retain_local_start_date(link)
     latest = client.get(f"/projects/{link.project_id}/issues/{link.issue_iid}")
     remote = remote_state(latest, link, client)
-    merged, pending, conflicts = merge_states(link.snapshot, link.pending, remote, link.conflicts)
+    merged, pending, conflicts = merge_states(link.snapshot, link.pending, remote, link.conflicts, config)
     for name in merged["labels"]:
         if name not in labels:
             labels[name] = Tag.objects.get_or_create(name=name)[0].pk

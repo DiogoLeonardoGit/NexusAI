@@ -67,6 +67,8 @@ LMSTUDIO_MODEL = os.getenv("LMSTUDIO_MODEL", "qwen2.5-14b-instruct")
 WHISPER_MODEL = os.getenv("WHISPER_MODEL", str(PROJECT_DIR / "models" / "faster-whisper-medium"))
 WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", "cpu")
 WHISPER_COMPUTE_TYPE = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
+# Reserve CPU capacity for the meeting client without changing inference quality.
+WHISPER_CPU_THREADS = max(1, int(os.getenv("WHISPER_CPU_THREADS", "2")))
 DIARIZATION_SEGMENTATION_MODEL = os.getenv(
     "DIARIZATION_SEGMENTATION_MODEL",
     str(PROJECT_DIR / "models" / "sherpa-onnx-pyannote-segmentation-3-0" / "model.onnx"),

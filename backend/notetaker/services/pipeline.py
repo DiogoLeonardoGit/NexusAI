@@ -25,6 +25,7 @@ from notetaker.models import (
 )
 
 from .dates import parse_spoken_date
+from .outlook_sync import has_outlook_event
 from .diarization import diarize_session
 from .lmstudio import (
     ACTIVE_LISTENING_SYSTEM_PROMPT, MEETING_ANALYSIS_SYSTEM_PROMPT,
@@ -397,7 +398,10 @@ def _persist_meeting_tasks(job, segments, transcript, items):
                     "creation_source": Task.CreationSource.SYSTEM,
                 },
             )
-            # Labels belong to tasks and are assigned independently of the meeting.
+            # Only new extracted tasks receive the configured destination labels.
+            if created:
+                from .task_defaults import apply_task_defaults
+                apply_task_defaults(task)
             if task.due_at and not task.due_is_ambiguous:
                 Reminder.objects.get_or_create(task=task, remind_at=task.due_at)
 
@@ -493,6 +497,8 @@ def process_active_listening_extraction_job(job: ProcessingJob):
                 evidence="",
                 creation_source=Task.CreationSource.SYSTEM,
             )
+            from .task_defaults import apply_task_defaults
+            apply_task_defaults(task)
             if task.due_at and not task.due_is_ambiguous:
                 Reminder.objects.create(task=task, remind_at=task.due_at)
 
@@ -959,6 +965,8 @@ def process_summary_job(job: ProcessingJob):
             Q(created_at__date=summary_date) | Q(completed_at__date=summary_date)
         ).distinct()
         notes = Note.objects.filter(created_at__date=summary_date)
+        from .gitlab_repositories import visible_tasks
+        tasks = visible_tasks(tasks)
         daily_parts.extend(f"Task [{task.status}]: {task.title}" for task in tasks)
         daily_parts.extend(f"Personal note: {note.body}" for note in notes)
         transcript = "\n".join(daily_parts)
@@ -996,7 +1004,8 @@ def process_summary_job(job: ProcessingJob):
                 "open_questions": [] if job.session_id else result.get("open_questions", []),
             },
         )
-        if job.session_id and (not job.session.title or job.session.title.startswith("Sessão ")):
+        # Outlook owns the initial meeting title, including subjects beginning with "Sessão ".
+        if job.session_id and (not job.session.title or job.session.title.startswith("Sessão ")) and not has_outlook_event(job.session_id):
             _set_job_progress(job.pk, 95, "A renomear a sessão")
             _ensure_job_active(job.pk)
             title = _short_title(result.get("title")) or _keyword_title(transcript)

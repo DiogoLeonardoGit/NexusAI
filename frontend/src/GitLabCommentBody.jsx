@@ -20,7 +20,7 @@ function CommentImage({ taskId, source, alt, width, height }) {
     if (!visible) return;
     const controller = new AbortController();
     setImage(""); setError("");
-    apiImage(`/tasks/${taskId}/comment-image/?source=${encodeURIComponent(source)}`, { signal: controller.signal })
+    apiImage(/^\/task-images\/[a-f0-9]{32}\.(png|jpg|gif|webp)$/.test(source) ? source : `/tasks/${taskId}/comment-image/?source=${encodeURIComponent(source)}`, { signal: controller.signal })
       .then((value) => { if (!controller.signal.aborted) setImage(value); })
       .catch((failure) => { if (!controller.signal.aborted) setError(failure.message); });
     return () => controller.abort();
@@ -46,7 +46,7 @@ function imageDimension(attributes, name) {
 }
 
 // Group adjacent Markdown images; text between galleries keeps its original order.
-export default function GitLabCommentBody({ taskId, text = "", className = "gitlab-comment-body" }) {
+export default function GitLabCommentBody({ taskId, text = "", className = "gitlab-comment-body", localImagesOnly = false, onChecklistChange, checklistDisabled = false }) {
   const pattern = /!\[([^\]\n]*)\]\((<[^<>\n]+>|(?:[^\s<>()]|\([^()\s]*\))+)(?:\s+"[^"\n]*")?\)(?:\{([^{}\n]*)\})?/g;
   // Markdown image examples inside code must stay text rather than trigger downloads.
   const codeRanges = Array.from(text.matchAll(/(?<fence>^ {0,3}(?<marker>`{3,}|~{3,})[^\n]*\n[\s\S]*?^ {0,3}\k<marker>[`~]*[ \t]*(?=\n|$))|(?<inline>`+)[^`]*?\k<inline>/gm),
@@ -54,6 +54,12 @@ export default function GitLabCommentBody({ taskId, text = "", className = "gitl
   const parts = [];
   let gallery = [];
   let start = 0;
+  // Image galleries split the Markdown into fragments; keep checkbox positions in the full source.
+  const markdownPart = (key, from, to = text.length, trim = true) => {
+    const source = text.slice(from, to), leading = trim ? source.match(/^(?:\r\n|\r|\n)+/)?.[0].length || 0 : 0;
+    const body = trim ? source.slice(leading).replace(/(?:\r\n|\r|\n)+$/g, "") : source;
+    return <MarkdownBody key={key} text={body} sourceOffset={from + leading} onChecklistChange={onChecklistChange} checklistDisabled={checklistDisabled}/>;
+  };
   const flushGallery = () => {
     if (!gallery.length) return;
     parts.push(<div className="gitlab-image-gallery" key={`gallery-${parts.length}`}>{gallery}</div>);
@@ -61,18 +67,20 @@ export default function GitLabCommentBody({ taskId, text = "", className = "gitl
   };
   for (const match of text.matchAll(pattern)) {
     if (codeRanges.some(([from, to]) => match.index >= from && match.index < to)) continue;
+    const source = match[2].replace(/^<|>$/g, "");
+    // Notes only load private local attachments; remote task images require a task identity.
+    if (localImagesOnly && !/^\/task-images\/[a-f0-9]{32}\.(png|jpg|gif|webp)$/.test(source)) continue;
     const between = text.slice(start, match.index);
     if (between.trim()) {
       flushGallery();
-      parts.push(<MarkdownBody key={`text-${match.index}`} text={between.replace(/^\n+|\n+$/g, "")}/>);
+      parts.push(markdownPart(`text-${match.index}`, start, match.index));
     }
-    const source = match[2].replace(/^<|>$/g, "");
     gallery.push(<CommentImage key={`${match.index}-${source}`} taskId={taskId} source={source} alt={match[1]}
       width={imageDimension(match[3], "width")} height={imageDimension(match[3], "height")}/>);
     start = match.index + match[0].length;
   }
   const hasImages = gallery.length > 0 || parts.length > 0;
   flushGallery();
-  parts.push(<MarkdownBody key="tail" text={hasImages ? text.slice(start).replace(/^\n+/, "") : text}/>);
+  parts.push(markdownPart("tail", hasImages ? start : 0, text.length, hasImages));
   return <div className={className}>{parts}</div>;
 }

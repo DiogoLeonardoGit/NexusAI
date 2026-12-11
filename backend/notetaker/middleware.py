@@ -1,3 +1,6 @@
+import logging
+from time import perf_counter
+
 from django.conf import settings
 from django.http import JsonResponse
 
@@ -16,4 +19,12 @@ class LocalOnlyMiddleware:
             supplied = request.headers.get("X-Local-Token", "")
             if not supplied or supplied != settings.LOCAL_API_TOKEN:
                 return JsonResponse({"detail": "Invalid local token."}, status=401)
-        return self.get_response(request)
+        started = perf_counter()
+        response = self.get_response(request)
+        elapsed = (perf_counter() - started) * 1000
+        response.headers["Server-Timing"] = f"local;dur={elapsed:.1f}"
+        if elapsed >= 1000:
+            # Route patterns omit queries, request bodies and credentials.
+            route = getattr(request.resolver_match, "route", "unresolved")
+            logging.getLogger(__name__).info("Slow local request: %s %s %s %.0fms", request.method, route, response.status_code, elapsed)
+        return response

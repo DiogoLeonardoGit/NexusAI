@@ -1,11 +1,15 @@
 let configuration;
+let configurationRequest;
 
 
 export async function getConfiguration() {
   if (!configuration) {
-    configuration = window.notetaker
-      ? await window.notetaker.config()
-      : { apiBase: "http://127.0.0.1:8765/api", apiToken: "development-token" };
+    // Share startup IPC across simultaneous requests; failed configuration can retry.
+    configurationRequest ||= Promise.resolve().then(() => window.notetaker
+      ? window.notetaker.config()
+      : { apiBase: "http://127.0.0.1:8765/api", apiToken: "development-token" });
+    try { configuration = await configurationRequest; }
+    finally { configurationRequest = null; }
   }
   return configuration;
 }
@@ -25,11 +29,16 @@ async function request(path, options = {}) {
   headers.set("X-Local-Token", config.apiToken);
   if (options.body && !(options.body instanceof FormData)) headers.set("Content-Type", "application/json");
   let response;
+  const started = performance.now();
   try {
     response = await fetch(`${config.apiBase}${path}`, { ...options, headers });
   } catch (error) {
     if (error.name === "AbortError") throw error;
     throw new ApiError("Não foi possível ligar ao serviço local. Tenta novamente dentro de instantes.");
+  } finally {
+    const elapsed = Math.round(performance.now() - started);
+    // Log route only: queries and payloads may contain private content.
+    if (elapsed >= 1000) console.info("[local-api]", options.method || "GET", path.split("?")[0], elapsed, "ms");
   }
   if (!response.ok) {
     const messages = {

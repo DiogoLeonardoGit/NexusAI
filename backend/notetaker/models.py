@@ -24,12 +24,14 @@ class Tag(models.Model):
 class CaptureSession(models.Model):
     project = models.ForeignKey(Project, null=True, blank=True, on_delete=models.SET_NULL)
     tags = models.ManyToManyField(Tag, blank=True)
+    recurring_series = models.ForeignKey("OutlookSeries", related_name="associated_meetings", null=True, blank=True, on_delete=models.SET_NULL)
 
     class Language(models.TextChoices):
         PORTUGUESE = "pt", "Português"
         ENGLISH = "en", "English"
 
     class Status(models.TextChoices):
+        SCHEDULED = "scheduled", "Agendada"
         ACTIVE = "active", "Active"
         PAUSED = "paused", "Paused"
         COMPLETE = "complete", "Complete"
@@ -44,6 +46,47 @@ class CaptureSession(models.Model):
 
     class Meta:
         ordering = ["-started_at"]
+
+
+class OutlookSeries(models.Model):
+    """Own local knowledge and organization shared by one account's recurring series."""
+
+    account_id = models.CharField(max_length=255)
+    remote_id = models.CharField(max_length=1024)
+    title = models.CharField(max_length=240, blank=True)
+    unavailable = models.BooleanField(default=False)
+    project = models.ForeignKey(Project, null=True, blank=True, on_delete=models.SET_NULL)
+    tags = models.ManyToManyField(Tag, blank=True)
+    organization_configured = models.BooleanField(default=False)
+    notification_minutes = models.JSONField(null=True, blank=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["account_id", "remote_id"], name="unique_outlook_series")]
+
+
+class OutlookEvent(models.Model):
+    """Cache one Outlook occurrence, preserving its notes when it changes or disappears."""
+
+    account_id = models.CharField(max_length=255)
+    remote_id = models.CharField(max_length=1024)
+    title = models.CharField(max_length=240)
+    starts_at = models.DateTimeField()
+    ends_at = models.DateTimeField()
+    all_day = models.BooleanField(default=False)
+    cancelled = models.BooleanField(default=False)
+    series = models.ForeignKey(OutlookSeries, null=True, blank=True, on_delete=models.SET_NULL, related_name="events")
+    details = models.JSONField(default=dict, blank=True)
+    notification_minutes = models.JSONField(null=True, blank=True)
+    session = models.OneToOneField(
+        CaptureSession, null=True, blank=True, on_delete=models.SET_NULL, related_name="outlook_event"
+    )
+    before_notified_at = models.DateTimeField(null=True, blank=True)
+    start_notified_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["starts_at", "id"]
+        constraints = [models.UniqueConstraint(fields=["account_id", "remote_id"], name="unique_outlook_occurrence")]
+        indexes = [models.Index(fields=["account_id", "starts_at"])]
 
 
 class Speaker(models.Model):
@@ -140,6 +183,7 @@ class Note(models.Model):
     session = models.ForeignKey(
         CaptureSession, related_name="notes", null=True, blank=True, on_delete=models.SET_NULL
     )
+    series = models.ForeignKey(OutlookSeries, related_name="notes", null=True, blank=True, on_delete=models.SET_NULL)
     title = models.CharField(max_length=240, blank=True)
     body = models.TextField()
     created_at = models.DateTimeField(auto_now_add=True)
@@ -184,6 +228,7 @@ class Task(models.Model):
     session = models.ForeignKey(
         CaptureSession, related_name="tasks", null=True, blank=True, on_delete=models.SET_NULL
     )
+    series = models.ForeignKey(OutlookSeries, related_name="tasks", null=True, blank=True, on_delete=models.SET_NULL)
     source_segment = models.ForeignKey(
         TranscriptSegment, null=True, blank=True, on_delete=models.SET_NULL
     )
@@ -246,7 +291,21 @@ class Reminder(models.Model):
     remind_at = models.DateTimeField()
     status = models.CharField(max_length=16, choices=Status.choices, default=Status.SCHEDULED)
     notified_at = models.DateTimeField(null=True, blank=True)
+    repeat_interval_minutes = models.PositiveIntegerField(default=0)
+    next_notify_at = models.DateTimeField(null=True, blank=True)
+    silenced_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
+
+    @classmethod
+    def schedule_for(cls, task, minutes_before=15, repeat_minutes=0):
+        """Keep the initial offset stable and schedule future repeats without replaying missed alerts."""
+        from datetime import timedelta
+        from django.utils import timezone
+
+        first = task.due_at - timedelta(minutes=minutes_before)
+        now = timezone.now()
+        next_at = now + timedelta(minutes=repeat_minutes) if repeat_minutes and first <= now else None
+        return cls.objects.create(task=task, remind_at=first, repeat_interval_minutes=repeat_minutes, next_notify_at=next_at)
 
     class Meta:
         ordering = ["remind_at"]

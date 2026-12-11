@@ -1,7 +1,7 @@
 {
   "name": "nexus-ai",
-  "version": "0.1.0",
-  "description": "Assistente pessoal offline para reuniões, notas, tarefas e lembretes.",
+  "version": "1.2.5",
+  "description": "Nexus AI",
   "author": "Nexus AI",
   "private": true,
   "main": "electron/main.cjs",
@@ -39,6 +39,7 @@
       {"from": "../models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx", "to": "models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx"}
     ],
     "win": {"target": "nsis", "icon": "build/icon.ico"},
+    "nsis": {"include": "build/installer.nsh", "perMachine": false, "artifactName": "${productName} Setup ${version}.${ext}"},
     "directories": {"output": "release"}
   }
 }

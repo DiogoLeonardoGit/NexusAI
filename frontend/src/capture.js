@@ -1,3 +1,4 @@
+import { formatDateTime } from "./dates";
 import { api } from "./api";
 
 
@@ -81,11 +82,9 @@ function automaticDisplayMedia() {
   });
 }
 
-export async function startCapture(onError, microphoneDeviceId = "", automatic = false) {
-  const session = await api("/sessions/", {
-    method: "POST",
-    body: JSON.stringify({ title: `Sessão ${new Date().toLocaleString()}`, started_at: new Date().toISOString() }),
-  });
+export async function startCapture(onError, microphoneDeviceId = "", automatic = false, preparedSessionId = null) {
+  // Acquire media first: a failed permission prompt must not create a duplicate/empty meeting.
+  let session = null;
   let microphone;
   let display;
   try {
@@ -100,6 +99,9 @@ export async function startCapture(onError, microphoneDeviceId = "", automatic =
     display = await (automatic ? automaticDisplayMedia() : navigator.mediaDevices.getDisplayMedia({ video: true, audio: true }));
     const systemTracks = display.getAudioTracks();
     if (!systemTracks.length) throw new Error("O Windows não disponibilizou áudio do sistema para esta captura.");
+    session = preparedSessionId
+      ? await api(`/sessions/${preparedSessionId}/start/`, { method: "POST" })
+      : await api("/sessions/", { method: "POST", body: JSON.stringify({ title: `Sessão ${formatDateTime(new Date())}`, started_at: new Date().toISOString() }) });
     const systemAudio = new MediaStream(systemTracks);
     display.getVideoTracks().forEach((track) => track.stop());
     const pendingUploads = [];
@@ -109,25 +111,29 @@ export async function startCapture(onError, microphoneDeviceId = "", automatic =
     ];
     return {
       session,
-      async stop() {
+      async stop(onPhase = () => {}) {
         const endedAt = new Date().toISOString();
+        onPhase("A parar captura…");
         try {
           await Promise.all(recorders.map((recorder) => recorder.stop()));
-          await Promise.all(pendingUploads);
         } finally {
+          // Release the devices after flushing MediaRecorder, before network waits.
           microphone.getTracks().forEach((track) => track.stop());
           systemAudio.getTracks().forEach((track) => track.stop());
-          await api(`/sessions/${session.id}/complete/`, {
-            method: "POST",
-            body: JSON.stringify({ ended_at: endedAt }),
-          });
         }
+        onPhase("A guardar áudio…");
+        await Promise.all(pendingUploads);
+        onPhase("A terminar reunião…");
+        return api(`/sessions/${session.id}/complete/`, {
+          method: "POST",
+          body: JSON.stringify({ ended_at: endedAt }),
+        });
       },
     };
   } catch (error) {
     microphone?.getTracks().forEach((track) => track.stop());
     display?.getTracks().forEach((track) => track.stop());
-    await api(`/sessions/${session.id}/complete/`, { method: "POST" }).catch(onError);
+    if (session) await api(`/sessions/${session.id}/complete/`, { method: "POST" }).catch(onError);
     throw error;
   }
 }
@@ -154,10 +160,10 @@ export async function startActiveListening(onError, microphoneDeviceId = "") {
     async stop() {
       try {
         await recorder.stop();
-        await Promise.all(pendingUploads);
       } finally {
         microphone.getTracks().forEach((track) => track.stop());
       }
+      await Promise.all(pendingUploads);
     },
   };
 }
