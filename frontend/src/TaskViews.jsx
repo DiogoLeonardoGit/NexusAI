@@ -1,4 +1,5 @@
 import ActionButton from "./ActionButton";
+import { confirmAction } from "./ConfirmationDialog";
 import { useEffect, useRef, useState } from "react";
 import { api } from "./api";
 import MultiSelect from "./MultiSelect";
@@ -164,7 +165,7 @@ function LocalTagManager({ tags, refresh, onError }) {
     finally { setBusy(false); }
   };
   const remove = async (tag) => {
-    if (busy || tag.is_gitlab || !window.confirm(`Eliminar a etiqueta “${tag.name}”? As associações e a sua vista serão removidas. As tarefas, reuniões e notas serão mantidas.`)) return;
+    if (busy || tag.is_gitlab || !(await confirmAction(`Eliminar a etiqueta “${tag.name}”? As associações e a sua vista serão removidas. As tarefas, reuniões e notas serão mantidas.`))) return;
     setBusy(true);
     try {
       await api(`/tags/${tag.id}/`, { method: "DELETE" });

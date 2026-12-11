@@ -1,5 +1,6 @@
 import { formatDateTime } from "./dates";
 import ActionButton from "./ActionButton";
+import { confirmAction } from "./ConfirmationDialog";
 import { useEffect, useRef, useState } from "react";
 import { api } from "./api";
 import Select from "./Select";
@@ -92,7 +93,7 @@ export default function Notes({ notes, sessions, projects, refresh, onError, onO
   };
   // Confirm permanent deletion through the existing API, then refresh all note views.
   const deleteNote = async (note) => {
-    if (locked || !window.confirm(`Eliminar a nota “${note.title || (note.series ? "Nota global" : note.session ? "Nota de reunião" : "Nota pessoal") }”? ${note.series ? "A nota será removida de todas as reuniões da série. " : ""}Esta ação não pode ser anulada.`)) return;
+    if (locked || !(await confirmAction(`Eliminar a nota “${note.title || (note.series ? "Nota global" : note.session ? "Nota de reunião" : "Nota pessoal") }”? ${note.series ? "A nota será removida de todas as reuniões da série. " : ""}Esta ação não pode ser anulada.`))) return;
     setBusy(true); setDeletingId(note.id);
     try {
       await api(`/notes/${note.id}/`, { method: "DELETE" });

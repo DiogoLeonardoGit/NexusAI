@@ -11,6 +11,20 @@ contextBridge.exposeInMainWorld("notetaker", {
   disconnectOutlook: () => ipcRenderer.invoke("outlook:disconnect"),
   syncOutlook: (range) => ipcRenderer.invoke("outlook:sync", range),
   setMeetingDetection: (enabled) => ipcRenderer.invoke("meeting:detection:set", enabled),
+  setAutomaticMeetingMode: (mode) => ipcRenderer.invoke("meeting:automatic:set-mode", mode),
+  authorizeScheduledMeeting: (requestId) => ipcRenderer.invoke("meeting:scheduled:authorize", requestId),
+  dismissScheduledMeeting: (requestId) => ipcRenderer.invoke("meeting:scheduled:dismiss", requestId),
+  // Forward only the calendar occurrence offered by the main process.
+  onScheduledMeeting: (callback) => {
+    const listener = (_event, offer) => callback(offer);
+    ipcRenderer.on("meeting:scheduled", listener);
+    return () => ipcRenderer.removeListener("meeting:scheduled", listener);
+  },
+  // Only a current user gesture can authorize a delayed manual capture.
+  authorizeMeetingCapture: () => {
+    if (!navigator.userActivation.isActive) return Promise.reject(new Error("Usa Iniciar reunião para tentar novamente."));
+    return ipcRenderer.invoke("meeting:capture:authorize");
+  },
   activateMeetingCapture: () => ipcRenderer.invoke("meeting:capture:activate"),
   onMeetingDetection: (callback) => {
     const listener = (_event, state) => callback(state);

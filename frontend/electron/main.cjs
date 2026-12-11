@@ -15,7 +15,12 @@ let mainWindow;
 let tray;
 let captureState = "paused";
 let trayControls = { ready: false, recording: false, listeningEnabled: false, busy: false };
-let trayCapturePermitUntil = 0;
+let captureStartPermitUntil = 0;
+let automaticMeetingMode = "off";
+let scheduledMeetingTimer = null;
+let scheduledMeetingPoll = false;
+let pendingScheduledMeeting = null;
+const offeredScheduledMeetings = new Map();
 const backendProcesses = [];
 const appDisplayName = "Nexus AI";
 const userDataPath = path.join(app.getPath("appData"), appDisplayName);
@@ -315,7 +320,7 @@ function sendTrayCommand(action) {
   if (action === "start-meeting") {
     if (trayControls.recording) return;
     // One native activation is allowed after pending microphone uploads finish.
-    trayCapturePermitUntil = Date.now() + 120000;
+    captureStartPermitUntil = Date.now() + 120000;
     showMainWindow();
   } else if (action === "stop-meeting") {
     if (!trayControls.recording) return;
@@ -385,19 +390,116 @@ app.whenReady().then(() => {
 });
 
 ipcMain.handle("config:get", () => ({ apiBase, apiToken, version: app.getVersion() }));
+/** Read the existing local calendar/session API without exposing its token. */
+async function meetingCalendarRequest(route) {
+  const response = await fetch(apiBase + route, {
+    redirect: "error", signal: AbortSignal.timeout(10000),
+    headers: { Accept: "application/json", "X-Local-Token": apiToken },
+  });
+  const result = await readOutlookJson(response, "Calendário de reuniões automáticas");
+  if (!response.ok) throw new Error(result?.detail || "Não foi possível consultar o calendário de reuniões.");
+  return result;
+}
+
+/** Restrict scheduled capture to timed, available occurrences currently in progress. */
+function availableScheduledMeeting(event, now = Date.now()) {
+  return event && !event.all_day && !event.cancelled && event.available !== false &&
+    event.details?.response !== "declined" && Date.parse(event.starts_at) <= now && now < Date.parse(event.ends_at);
+}
+
+/** Offer each occurrence once, near its start, without interrupting another capture. */
+async function pollScheduledMeetings() {
+  if (automaticMeetingMode !== "scheduled" || scheduledMeetingPoll || !mainWindow || mainWindow.isDestroyed() ||
+      mainWindow.webContents.isLoading() || !trayControls.ready || trayControls.busy || trayControls.recording) return;
+  const now = Date.now();
+  if (pendingScheduledMeeting && pendingScheduledMeeting.expiresAt > now) return;
+  pendingScheduledMeeting = null;
+  scheduledMeetingPoll = true;
+  try {
+    const config = await meetingCalendarRequest("/outlook/");
+    if (!config.enabled) return;
+    const query = new URLSearchParams({ start: new Date(now - 60000).toISOString(), end: new Date(now + 1).toISOString() });
+    const events = await meetingCalendarRequest(`/outlook/events/?${query}`);
+    if (!Array.isArray(events)) throw new Error("Lista de reuniões agendadas inválida.");
+    for (const [key, endsAt] of offeredScheduledMeetings) if (endsAt < now) offeredScheduledMeetings.delete(key);
+    const candidates = events.filter((event) => availableScheduledMeeting(event, now) && Date.parse(event.starts_at) >= now - 60000)
+      .sort((a, b) => Date.parse(a.starts_at) - Date.parse(b.starts_at) || a.id - b.id);
+    for (const event of candidates) {
+      const key = `${event.id}:${event.starts_at}`;
+      if (offeredScheduledMeetings.has(key)) continue;
+      if (event.session) {
+        const session = await meetingCalendarRequest(`/sessions/${event.session}/`);
+        if (session.status !== "scheduled") continue;
+      }
+      if (automaticMeetingMode !== "scheduled" || trayControls.busy || trayControls.recording || mainWindow.isDestroyed()) return;
+      const offer = { event, requestId: randomBytes(16).toString("hex"), expiresAt: Date.now() + 120000, authorized: false };
+      offeredScheduledMeetings.set(key, Date.parse(event.ends_at));
+      pendingScheduledMeeting = offer;
+      mainWindow.webContents.send("meeting:scheduled", { event, requestId: offer.requestId });
+      break;
+    }
+  } finally { scheduledMeetingPoll = false; }
+}
+
+/** Apply one automatic-start mode and keep scheduled polling independent of window focus. */
+ipcMain.handle("meeting:automatic:set-mode", (event, mode) => {
+  if (event.sender !== mainWindow?.webContents || !["off", "scheduled", "detected"].includes(mode)) throw new Error("Pedido inválido.");
+  if (mode !== automaticMeetingMode) {
+    automaticMeetingMode = mode;
+    pendingScheduledMeeting = null;
+    clearInterval(scheduledMeetingTimer);
+    scheduledMeetingTimer = null;
+    if (mode === "scheduled") {
+      const poll = () => pollScheduledMeetings().catch((error) => console.error("[scheduled meetings]", error.message));
+      scheduledMeetingTimer = setInterval(poll, 15000);
+      poll();
+    }
+  }
+  return meetingDetector.setEnabled(mode === "detected");
+});
+
+/** Authorize only an occurrence offered by the main process, rechecking live calendar state. */
+ipcMain.handle("meeting:scheduled:authorize", async (event, requestId) => {
+  const pending = pendingScheduledMeeting;
+  if (event.sender !== mainWindow?.webContents || automaticMeetingMode !== "scheduled" || !pending ||
+      pending.requestId !== requestId || pending.authorized || pending.expiresAt <= Date.now() || trayControls.recording) throw new Error("O início agendado já não está disponível.");
+  const config = await meetingCalendarRequest("/outlook/");
+  const calendarEvent = await meetingCalendarRequest(`/outlook/events/${pending.event.id}/`);
+  if (!config.enabled || !availableScheduledMeeting(calendarEvent) || calendarEvent.starts_at !== pending.event.starts_at) throw new Error("Esta reunião já não está disponível para iniciar automaticamente.");
+  if (calendarEvent.session) {
+    const session = await meetingCalendarRequest(`/sessions/${calendarEvent.session}/`);
+    if (session.status !== "scheduled") throw new Error("Esta reunião já foi iniciada.");
+  }
+  if (automaticMeetingMode !== "scheduled" || pendingScheduledMeeting !== pending || pending.expiresAt <= Date.now() || trayControls.recording) throw new Error("O início agendado foi cancelado.");
+  pending.authorized = true;
+});
+
+/** Revoke the matching scheduled offer when its prompt is cancelled or dismissed. */
+ipcMain.handle("meeting:scheduled:dismiss", (event, requestId) => {
+  if (event.sender !== mainWindow?.webContents) throw new Error("Pedido inválido.");
+  if (pendingScheduledMeeting?.requestId === requestId) pendingScheduledMeeting = null;
+});
+
 ipcMain.handle("meeting:detection:set", (event, enabled) => {
   if (event.sender !== mainWindow?.webContents || typeof enabled !== "boolean") throw new Error("Pedido inválido.");
   return meetingDetector.setEnabled(enabled);
 });
-// Grant activation only after a detected call or an unconsumed native tray click.
+// Preserve one explicit button start while active-listening uploads finish.
+ipcMain.handle("meeting:capture:authorize", (event) => {
+  if (event.sender !== mainWindow?.webContents) throw new Error("Pedido inválido.");
+  captureStartPermitUntil = Date.now() + 120000;
+});
+// Grant activation after a detected call, an explicit start or an authorized calendar occurrence.
 // No renderer-supplied JavaScript crosses this bridge.
 ipcMain.handle("meeting:capture:activate", async (event) => {
   const detectedCall = meetingDetector.enabled && meetingDetector.state.calls.length && !meetingDetector.state.error;
-  const trayStart = Date.now() < trayCapturePermitUntil;
-  if (event.sender !== mainWindow?.webContents || (!detectedCall && !trayStart)) {
+  const explicitStart = Date.now() < captureStartPermitUntil;
+  const scheduledStart = automaticMeetingMode === "scheduled" && pendingScheduledMeeting?.authorized && pendingScheduledMeeting.expiresAt > Date.now() && Date.parse(pendingScheduledMeeting.event.ends_at) > Date.now();
+  if (event.sender !== mainWindow?.webContents || (!detectedCall && !explicitStart && !scheduledStart)) {
     throw new Error("Não existe um início de reunião autorizado. Usa Iniciar reunião para tentar novamente.");
   }
-  trayCapturePermitUntil = 0;
+  captureStartPermitUntil = 0;
+  if (scheduledStart) pendingScheduledMeeting = null;
   await mainWindow.webContents.executeJavaScript("window.dispatchEvent(new Event('notetaker:request-display-media')); void 0;", true);
 });
 
@@ -597,7 +699,7 @@ ipcMain.on("tray:state", (event, state) => {
   if (event.sender !== mainWindow?.webContents || !state ||
       ["recording", "listeningEnabled", "busy"].some((key) => typeof state[key] !== "boolean")) return;
   trayControls = { ready: true, recording: state.recording, listeningEnabled: state.listeningEnabled, busy: state.busy };
-  if (!state.busy) trayCapturePermitUntil = 0;
+  if (!state.busy) captureStartPermitUntil = 0;
   tray?.rebuild();
 });
 
@@ -612,6 +714,7 @@ ipcMain.handle("login:set", (_event, enabled) => {
 
 app.on("before-quit", () => {
   app.isQuitting = true;
+  clearInterval(scheduledMeetingTimer);
   dismissCaptureReminder();
   meetingDetector.setEnabled(false);
   backendProcesses.forEach((process) => process.kill());

@@ -1,4 +1,5 @@
 import ActionButton from "./ActionButton";
+import { confirmAction } from "./ConfirmationDialog";
 import { useEffect, useRef, useState } from "react";
 import { api, apiAudio } from "./api";
 import Select from "./Select";
@@ -136,7 +137,7 @@ export default function AudioTrimEditor({ meeting, disabled, onApplied, onError,
     if (blocked) { seekTarget.current.play = false; player.current?.pause(); setPlaying(false); }
   }, [blocked]);
   const apply = async () => {
-    if (!valid || !window.confirm("Eliminar definitivamente os áudios e o texto fora do intervalo escolhido? Os blocos recortados serão retranscritos. O resumo pode precisar de regeneração; as tarefas serão preservadas.")) return;
+    if (!valid || !(await confirmAction("Eliminar definitivamente os áudios e o texto fora do intervalo escolhido? Os blocos recortados serão retranscritos. O resumo pode precisar de regeneração; as tarefas serão preservadas."))) return;
     setBusy(true);
     player.current?.pause();
     try {

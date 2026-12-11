@@ -11,10 +11,11 @@ class MeetingDetector {
     this.state = { calls: [], error: "" };
     this.samples = new Map();
     this.unknown = new Set();
+    this.sessionSequence = 0;
   }
 
   publish(error = "") {
-    this.state = { calls: [...this.samples.values()].filter((item) => item.active).map(({ id, name, confirmed }) => ({ id, name, confirmed: confirmed !== false && !this.unknown.has(id) })), error };
+    this.state = { calls: [...this.samples.values()].filter((item) => item.active).map(({ id, name, sessionId, confirmed }) => ({ id, name, sessionId, confirmed: confirmed !== false && !this.unknown.has(id) })), error };
     this.onState(this.state);
   }
 
@@ -76,8 +77,15 @@ class MeetingDetector {
         this.unknown = new Set(sample.unknown || []);
         const calls = sample.calls.filter((call) => ["teams", "webex"].includes(call.id));
         const present = new Set(calls.map((call) => call.id));
+        // Remember explicit end evidence without changing the existing 30-second
+        // absence grace period. A later call gets its own cancellation identity.
+        for (const id of sample.ended || []) {
+          const item = this.samples.get(id);
+          if (item) item.ended = true;
+        }
         for (const call of calls) {
-          const item = this.samples.get(call.id) || { ...call, hits: 0, misses: 0, active: false };
+          const previous = this.samples.get(call.id);
+          const item = previous && !previous.ended ? previous : { ...call, sessionId: ++this.sessionSequence, hits: 0, misses: 0, active: false };
           item.hits += 1; item.absentSince = null; item.confirmed = true;
           if (item.hits >= 2) item.active = true;
           this.samples.set(call.id, item);

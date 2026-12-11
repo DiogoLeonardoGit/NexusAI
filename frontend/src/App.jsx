@@ -1,5 +1,6 @@
 import { formatDate, formatDateTime } from "./dates";
 import ActionButton from "./ActionButton";
+import { confirmAction } from "./ConfirmationDialog";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
@@ -238,7 +239,7 @@ function Projects({ projects, tags, sessions, tasks, notes, summaries, refresh, 
   };
   // Removing a local label also removes its view, never its associated contents.
   const deleteTag = async (tag) => {
-    if (busy || tag.is_gitlab || !window.confirm(`Eliminar a etiqueta “${tag.name}”? As associações e a sua vista de tarefas serão removidas. As tarefas, reuniões e notas serão mantidas.`)) return;
+    if (busy || tag.is_gitlab || !(await confirmAction(`Eliminar a etiqueta “${tag.name}”? As associações e a sua vista de tarefas serão removidas. As tarefas, reuniões e notas serão mantidas.`))) return;
     setBusy("delete-tag"); setFormError({}); setSuccess("");
     try {
       await api(`/tags/${tag.id}/`, { method: "DELETE" });
@@ -601,6 +602,7 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
   const views = displayViews.map((view) => ({ ...view, ...viewOverrides[view.id] }));
   const quickFilters = selectedSource || !repositoryOptions.length ? config.filters || DEFAULT_FILTERS : combinedTaskFilters(preferences, repositoryOptions, selectedRepositories);
   const [newTags, setNewTags] = useState([]);
+  const newTagDefaultsScope = useRef(null);
   const [newMilestone, setNewMilestone] = useState("");
   const [newDueAt, setNewDueAt] = useState(""), [newReminder, setNewReminder] = useState(15);
   const [newRepeat, setNewRepeat] = useState(0), [repeatMinutes, setRepeatMinutes] = useState(0);
@@ -628,10 +630,12 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
   const [newOwner, setNewOwner] = useState({ owner: "self", owner_name: "", gitlab_assignee_id: null });
   const [ownerFilter, setOwnerFilter] = useState("all");
   const [filter, setFilter] = useState(initialFilter), [editingTask, setEditingTask] = useState(null);
-  const [newRepositoryId, setNewRepositoryId] = useState("");
+  const [newRepositoryId, setNewRepositoryId] = useState(null);
   const [publishingDestinations, setPublishingDestinations] = useState({});
   const soleRepository = selectedSource?.local ? "" : selectedRepository?.id || (repositoryOptions.length === 1 ? repositoryOptions[0].id : "");
-  const activeRepository = editingTask ? editingTask.repository_id || soleRepository : newRepositoryId || soleRepository;
+  // Null follows the initial destination; an explicit empty value means Locais.
+  const creationRepository = newRepositoryId ?? soleRepository;
+  const activeRepository = editingTask ? editingTask.repository_id || soleRepository : creationRepository;
   const repositoryQuery = activeRepository ? `?repository_id=${activeRepository}` : "";
   const publishRepository = (task) => publishingDestinations[task.id] || task.gitlab_repository_id || soleRepository;
   const [members, setMembers] = useState([]), [membersLoading, setMembersLoading] = useState(false);
@@ -654,6 +658,15 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
   const showCreate = createOpen ?? localCreateOpen;
   const creationVisible = !editingTask && ((!showSections && !compactCreate) || showCreate);
   const setShowCreate = onCreateOpenChange ?? setLocalCreateOpen;
+  // Seed each newly opened draft/destination once; rerenders must preserve manual label edits.
+  useEffect(() => {
+    if (!creationVisible) { newTagDefaultsScope.current = null; return; }
+    if (preferences.loading) return;
+    const scope = String(creationRepository || LOCAL_SOURCE_ID);
+    if (newTagDefaultsScope.current === scope) return;
+    newTagDefaultsScope.current = scope;
+    setNewTags([...(preferences.forRepository(scope).defaultTags || [])]);
+  }, [creationVisible, creationRepository, preferences.loading, preferences.forRepository]);
   // Changing the active tab chooses the next draft's scope without changing an open draft.
   useEffect(() => { if (!showCreate) setNewSeries(globalCreate ? contextSeries || null : null); }, [showCreate, globalCreate, contextSeries]);
   const [taskSearch, setTaskSearch] = useState(""), [taskOrder, setTaskOrder] = useState("default");
@@ -716,13 +729,13 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
   };
   const createTask = async (event) => {
     event.preventDefault();
-    if (!title.trim() || descriptionUploading) return;
+    if (!title.trim() || descriptionUploading || preferences.loading) return;
     const deadline = newDueAt ? new Date(newDueAt) : null;
     if (deadline && Number.isNaN(deadline.getTime())) { onError("Indica uma data limite válida."); return; }
     if (newRepeat && !deadline) { onError("Define uma data limite para o lembrete recorrente."); return; }
     const saved = await run("new", () => api("/tasks/", { method: "POST", body: JSON.stringify({ title: title.trim(), description: description.trim(), tags: newTags, ...newOwner, status: "todo", session: newSeries ? null : Number(newSession) || null, series: newSeries,
-      ...((newRepositoryId || soleRepository) ? { repository_id: Number(newRepositoryId || soleRepository) } : {}), ...(newMilestone ? { milestone_id: Number(newMilestone) } : {}), ...(deadline ? { due_at: deadline.toISOString(), reminder_offset_minutes: Number(newReminder), reminder_repeat_minutes: Number(newRepeat) } : {}) }) }));
-    if (saved) { setTitle(""); setDescription(""); setNewTags([]); setNewMilestone(""); setNewDueAt(""); setNewReminder(15); setNewRepeat(0); setNewOwner({ owner: "self", owner_name: "", gitlab_assignee_id: null }); setShowCreate(false); }
+      ...(creationRepository ? { repository_id: Number(creationRepository) } : {}), ...(newMilestone ? { milestone_id: Number(newMilestone) } : {}), ...(deadline ? { due_at: deadline.toISOString(), reminder_offset_minutes: Number(newReminder), reminder_repeat_minutes: Number(newRepeat) } : {}) }) }));
+    if (saved) { newTagDefaultsScope.current = null; setTitle(""); setDescription(""); setNewTags([]); setNewMilestone(""); setNewDueAt(""); setNewReminder(15); setNewRepeat(0); setNewOwner({ owner: "self", owner_name: "", gitlab_assignee_id: null }); setShowCreate(false); }
   };
   // Persist changes only for one selected origin; shared groups keep temporary display state.
   const updateView = (section, changes) => {
@@ -831,7 +844,7 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
     if (saved) setEditingTask(null);
   };
   const deleteTask = async (task) => {
-    if (!window.confirm(`${task.gitlab ? "Ocultar nesta app" : "Eliminar"} a tarefa “${task.title}”?`)) return;
+    if (!(await confirmAction(`${task.gitlab ? "Ocultar nesta app" : "Eliminar"} a tarefa “${task.title}”?`))) return;
     await run(`delete-${task.id}`, () => api(task.gitlab ? `/tasks/${task.id}/hide/` : `/tasks/${task.id}/`, { method: task.gitlab ? "POST" : "DELETE" }));
   };
   // Search narrows the existing status/owner view before sorting.
@@ -888,14 +901,14 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
     const labelIds = action === "remove_labels" ? removableLabels : addableLabels;
     if (busy || !selectedTaskIds.length || (["add_labels", "remove_labels"].includes(action) && !labelIds.length)) return;
     const openCount = selectedTasks.filter((task) => task.status !== "done").length;
-    if (action === "close" && (!openCount || !window.confirm(`Fechar ${openCount} tarefa(s) selecionada(s)? Os lembretes serão cancelados e as labels de progresso serão removidas. As alterações GitLab serão sincronizadas automaticamente quando a escrita estiver ativa.`))) return;
+    if (action === "close" && (!openCount || !(await confirmAction(`Fechar ${openCount} tarefa(s) selecionada(s)? Os lembretes serão cancelados e as labels de progresso serão removidas. As alterações GitLab serão sincronizadas automaticamente quando a escrita estiver ativa.`)))) return;
     if (action === "delete") {
       const linkedCount = selectedTasks.filter((task) => task.gitlab).length;
       const localCount = selectedTasks.length - linkedCount;
       const effects = [];
       if (localCount) effects.push(`${localCount} tarefa(s) local(is), os seus lembretes e registos de tempo serão eliminados definitivamente.`);
       if (linkedCount) effects.push(`${linkedCount} tarefa(s) GitLab serão apenas ocultadas nesta app, sem alterações no GitLab.`);
-      if (!window.confirm(`Eliminar ${selectedTasks.length} tarefa(s) selecionada(s)?\n\n${effects.join("\n")}`)) return;
+      if (!(await confirmAction(`Eliminar ${selectedTasks.length} tarefa(s) selecionada(s)?\n\n${effects.join("\n")}`))) return;
     }
     setActionResult("");
     const saved = await run("bulk", async () => {
@@ -1061,7 +1074,7 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
             {(task.evidence || task.source_segment || task.session) && <ReferenceInfo>{task.evidence && <span className="reference-text">{task.evidence}</span>}{(task.source_segment || task.session) && <ActionButton type="button" className="text-button" onClick={() => onOpenSource?.({ kind: "segment", meeting_id: task.source_meeting_id || task.session, segment_id: task.source_segment })}>Ver na reunião{task.source_start_ms != null ? ` · ${formatTranscriptTime(task.source_start_ms)}` : ""}</ActionButton>}</ReferenceInfo>}
           {isEditing && <fieldset className="task-edit-fields" disabled={Boolean(busy) || Boolean(task.gitlab && (!task.gitlab.active || task.gitlab.hidden))}>
             <div className="task-edit-organization-row">
-              {!task.gitlab && repositoryOptions.length > 1 && <label className="task-repository-field">Repositório de destino<Select aria-label="Repositório da tarefa" disabled={Boolean(busy)} value={editingTask.repository_id || ""} onChange={(event) => setEditingTask((current) => ({ ...current, repository_id: event.target.value ? Number(event.target.value) : "", milestone_id: null, owner: "self", owner_name: "", gitlab_assignee_id: null }))}><option value="">Sem destino GitLab</option>{repositoryOptions.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</Select></label>}
+              {!task.gitlab && repositoryOptions.length > 1 && <label className="task-repository-field">Repositório de destino<Select aria-label="Repositório da tarefa" disabled={Boolean(busy)} value={editingTask.repository_id || ""} onChange={(event) => setEditingTask((current) => ({ ...current, repository_id: event.target.value ? Number(event.target.value) : "", milestone_id: null, owner: "self", owner_name: "", gitlab_assignee_id: null }))}><option value="">Locais</option>{repositoryOptions.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</Select></label>}
               <TaskOwnerPicker value={editingTask} gitlabLinked={Boolean(task.gitlab)} onChange={(changes) => setEditingTask((current) => ({ ...current, ...changes }))} members={members} disabled={Boolean(busy) || Boolean(task.gitlab && (task.gitlab.detached || !task.gitlab.active || task.gitlab.hidden || !gitlabStatus?.enabled || !gitlabStatus?.has_token || membersLoading || membersError))}/>
               {<label className="milestone-field">Milestone<Select aria-label="Milestone da tarefa" value={editingTask.milestone_id ?? ""} disabled={task.gitlab?.detached || milestonesLoading || Boolean(milestonesError) || !gitlabStatus?.enabled || !gitlabStatus?.has_token} onChange={(event) => setEditingTask((current) => ({ ...current, milestone_id: event.target.value ? Number(event.target.value) : null }))}>
                 <option value="">{milestonesLoading ? "A consultar milestones…" : milestonesError ? "Erro ao consultar milestones" : "Sem milestone"}</option>
@@ -1142,7 +1155,7 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
       <label className="new-task-title">Título<input aria-label="Título da nova tarefa" autoFocus={showSections || compactCreate} value={title} onChange={(event) => setTitle(event.target.value)} placeholder="Adicionar uma tarefa…"/></label>
       <MarkdownEditor onError={onError} onUploadingChange={setDescriptionUploading} aria-label="Descrição da nova tarefa" rows={2} disabled={Boolean(busy)} value={description} onChange={(event) => setDescription(event.target.value)} placeholder="Descrição (opcional)"/>
       <div className="new-task-fields">
-        {repositoryOptions.length > 1 && <label>Repositório de destino<Select aria-label="Repositório da nova tarefa" value={newRepositoryId} disabled={Boolean(busy)} onChange={(event) => { setNewRepositoryId(event.target.value); setNewMilestone(""); setNewOwner({ owner: "self", owner_name: "", gitlab_assignee_id: null }); }}><option value="">Sem destino GitLab</option>{repositoryOptions.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</Select></label>}
+        {repositoryOptions.length > 1 && <label>Repositório de destino<Select aria-label="Repositório da nova tarefa" value={creationRepository} disabled={Boolean(busy)} onChange={(event) => { setNewRepositoryId(event.target.value); setNewMilestone(""); setNewOwner({ owner: "self", owner_name: "", gitlab_assignee_id: null }); }}><option value="">Locais</option>{repositoryOptions.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</Select></label>}
         <label className="new-task-labels">Etiquetas<MultiSelect label="Etiquetas da nova tarefa" options={tags} value={newTags} disabled={Boolean(busy) || preferences.loading} onChange={setNewTags}/></label>
         <label className="milestone-field">Milestone<Select aria-label="Milestone da nova tarefa" value={newMilestone} disabled={Boolean(busy) || milestonesLoading || Boolean(milestonesError) || !gitlabStatus?.enabled || !gitlabStatus?.has_token} onChange={(event) => setNewMilestone(event.target.value)}><option value="">{milestonesLoading ? "A carregar…" : "Sem milestone"}</option>{milestones.map((item) => <option key={item.id} value={item.id}>{item.title}</option>)}</Select></label>
         <label>Data limite<DateTimePicker label="Data limite da nova tarefa" value={newDueAt} disabled={Boolean(busy)} onChange={(event) => setNewDueAt(event.target.value)}/></label>
@@ -1152,7 +1165,7 @@ export function TaskList({ tasks, sections = [], showSections, refresh, onError,
       </div>
       {milestonesError && <p role="alert">{milestonesError} <ActionButton type="button" className="text-button" onClick={() => setMilestonesRetry((value) => value + 1)}>Tentar novamente</ActionButton></p>}
       <ReminderRepeat value={newRepeat} onChange={setNewRepeat} defaultMinutes={newReminder} disabled={Boolean(busy) || !newDueAt}/>
-      <div className="new-task-actions"><ActionButton type="submit" className="primary-action" disabled={Boolean(busy) || descriptionUploading || !title.trim()}>{busy === "new" && <Spinner/>}Adicionar tarefa</ActionButton>{(showSections || compactCreate) && <ActionButton type="button" className="secondary-action" disabled={Boolean(busy) || descriptionUploading} onClick={() => setShowCreate(false)}>Cancelar</ActionButton>}</div>
+      <div className="new-task-actions"><ActionButton type="submit" className="primary-action" disabled={Boolean(busy) || descriptionUploading || preferences.loading || !title.trim()}>{busy === "new" && <Spinner/>}Adicionar tarefa</ActionButton>{(showSections || compactCreate) && <ActionButton type="button" className="secondary-action" disabled={Boolean(busy) || descriptionUploading} onClick={() => setShowCreate(false)}>Cancelar</ActionButton>}</div>
     </form>}
     {membersLoading && <small role="status">A consultar pessoas do GitLab…</small>}
     {membersError && <div role="alert">Não foi possível consultar pessoas do GitLab: {membersError} <ActionButton type="button" disabled={Boolean(busy)} onClick={() => setMembersRetry((value) => value + 1)}>Tentar novamente</ActionButton></div>}
@@ -1383,8 +1396,8 @@ function Meetings({ sessions, refresh, onError, target, onNotice, projects, tags
     if (!newSpeaker.trim() || busy) return;
     run("add-speaker", async () => { await api("/speakers/", { method: "POST", body: JSON.stringify({ session: selected.id, label: newSpeaker.trim(), kind: "other" }) }); setNewSpeaker(""); });
   };
-  const removeSpeaker = (speaker) => {
-    if (busy || !window.confirm(`Remover ${speaker.label} dos participantes locais? O texto da transcrição será preservado; os segmentos deixam de ter este participante associado.`)) return;
+  const removeSpeaker = async (speaker) => {
+    if (busy || !(await confirmAction(`Remover ${speaker.label} dos participantes locais? O texto da transcrição será preservado; os segmentos deixam de ter este participante associado.`))) return;
     run(`remove-speaker-${speaker.id}`, () => api(`/speakers/${speaker.id}/`, { method: "DELETE" }));
   };
   const exportMarkdown = () => run("markdown", async () => { const content = await apiText(`/sessions/${selected.id}/markdown/`); await window.notetaker?.exportText({ content, defaultPath: `reuniao-${selected.id}.md` }); });
@@ -1404,10 +1417,10 @@ function Meetings({ sessions, refresh, onError, target, onNotice, projects, tags
   const regenerateTasks = () => run("tasks", () => api(
     `/sessions/${selected.id}/regenerate_tasks/`, { method: "POST" }
   ));
-  const retranscribe = () => {
+  const retranscribe = async () => {
     const missing = selected.processing.retranscription_missing_chunks > 0;
     const warning = missing ? "Faltam ficheiros de áudio. A transcrição será substituída apenas com os áudios disponíveis e o texto dos áudios em falta será removido. " : "Voltar a transcrever substituirá apenas a transcrição. ";
-    if (window.confirm(`${warning}O resumo e as tarefas não serão recalculados. Continuar?`)) {
+    if (await confirmAction(`${warning}O resumo e as tarefas não serão recalculados. Continuar?`)) {
       run("retranscribe", () => api(`/sessions/${selected.id}/retranscribe/`, {
         method: "POST", body: JSON.stringify({ confirm_missing_audio: missing }),
       }));
@@ -1418,7 +1431,7 @@ function Meetings({ sessions, refresh, onError, target, onNotice, projects, tags
     onNotice?.(transcriptionNotice(result));
   });
   const deleteMeeting = async () => {
-    if (!window.confirm("Eliminar esta reunião, a transcrição e o resumo? Esta ação não pode ser anulada.")) return;
+    if (!(await confirmAction("Eliminar esta reunião, a transcrição e o resumo? Esta ação não pode ser anulada."))) return;
     setBusy("delete");
     try {
       await api(`/sessions/${selected.id}/`, { method: "DELETE" });
@@ -1521,7 +1534,7 @@ function Meetings({ sessions, refresh, onError, target, onNotice, projects, tags
   })}</div></>;
 }
 
-function Settings({ ai, onOpenAISetup, microphoneId, setMicrophoneId, keepDisplayAwake, setKeepDisplayAwake, autoMeetingEnabled, setAutoMeetingEnabled, onError }) {
+function Settings({ ai, onOpenAISetup, microphoneId, setMicrophoneId, keepDisplayAwake, setKeepDisplayAwake, autoMeetingMode, setAutoMeetingMode, onError }) {
   const [devices, setDevices] = useState([]), [launchAtLogin, setLaunchAtLogin] = useState(false), [retentionDays, setRetentionDays] = useState(7), [maxGb, setMaxGb] = useState(5), [logHours, setLogHours] = useState(24), [defaultLanguage, setDefaultLanguage] = useState("pt"), [glossary, setGlossary] = useState(""), [busy, setBusy] = useState(false);
   const [models, setModels] = useState([]), [selectedModel, setSelectedModel] = useState(""), [savedModel, setSavedModel] = useState("");
   const [modelsLoading, setModelsLoading] = useState(false), [modelError, setModelError] = useState("");
@@ -1585,6 +1598,7 @@ function Settings({ ai, onOpenAISetup, microphoneId, setMicrophoneId, keepDispla
     </div>
     <div><label>Modelo de transcrição</label><strong>Faster Whisper Medium · PT/EN</strong></div>
     <div><label>Microfone</label><Select value={microphoneId} onChange={(event) => setMicrophoneId(event.target.value)}><option value="">Predefinido do Windows</option>{devices.map((device) => <option value={device.deviceId} key={device.deviceId}>{device.label || "Microfone"}</option>)}</Select></div>
+    <div><label>Iniciar reunião automáticamente</label><Select aria-label="Iniciar reunião automáticamente" value={autoMeetingMode} onChange={(event) => setAutoMeetingMode(event.target.value)}><option value="off">Desligado</option><option value="scheduled">À hora marcada no calendário, mesmo sem entrar na chamada</option><option value="detected">Apenas quando detetada uma chamada Teams/Webex</option></Select></div>
     <div><label>Idioma pré-definido</label><Select aria-label="Idioma pré-definido" value={defaultLanguage} onChange={(event) => { setDefaultLanguage(event.target.value); setSavedMessage(""); }}><option value="pt">Português</option><option value="en">English</option></Select></div>
     <div className="settings-limits wide"><label>Retenção máxima (dias)<input type="number" min="1" max="7" value={retentionDays} onChange={(event) => setRetentionDays(event.target.value)}/></label><label>Limite de áudio (GB)<input type="number" min="1" value={maxGb} onChange={(event) => setMaxGb(event.target.value)}/></label><label>Janela dos logs (horas)<input type="number" min="1" value={logHours} onChange={(event) => setLogHours(event.target.value)}/></label></div>
     <div className="wide"><label>Glossário de nomes, empresas e siglas</label><textarea value={glossary} onChange={(event) => setGlossary(event.target.value)} placeholder="Nomes e termos específicos das tuas reuniões"/></div>
@@ -1592,7 +1606,7 @@ function Settings({ ai, onOpenAISetup, microphoneId, setMicrophoneId, keepDispla
   <input type="checkbox" checked={keepDisplayAwake}
     onChange={(event) => setKeepDisplayAwake(event.target.checked)}/>
   Manter o ecrã ativo
-</label><label className="toggle"><input type="checkbox" checked={autoMeetingEnabled} onChange={(event) => setAutoMeetingEnabled(event.target.checked)}/> Iniciar reunião automaticamente ao entrar numa chamada Teams ou Webex</label><ActionButton className="save" onClick={save} disabled={busy || checkingCompatibility}>{busy && <Spinner/>}Guardar definições</ActionButton>{savedMessage && <p className="wide" role="status">{savedMessage}</p>}</article>;
+</label><ActionButton className="save" onClick={save} disabled={busy || checkingCompatibility}>{busy && <Spinner/>}Guardar definições</ActionButton>{savedMessage && <p className="wide" role="status">{savedMessage}</p>}</article>;
 }
 
 export default function App() {
@@ -1623,10 +1637,14 @@ export default function App() {
   const [taskTarget, setTaskTarget] = useState(null), [contentDetail, setContentDetail] = useState(null);
   const dashboardTaskScope = useRef(false);
   const [taskCreateOpen, setTaskCreateOpen] = useState(false);
-  const [autoMeetingEnabled, setAutoMeetingEnabled] = useState(() => localStorage.getItem("autoMeetingEnabled") !== "false");
+  const [autoMeetingMode, setAutoMeetingMode] = useState(() => {
+    const saved = localStorage.getItem("autoMeetingMode");
+    return ["off", "scheduled", "detected"].includes(saved) ? saved : localStorage.getItem("autoMeetingEnabled") === "false" ? "off" : "detected";
+  });
+  const autoMeetingEnabled = autoMeetingMode === "detected";
   const [detectedMeetings, setDetectedMeetings] = useState({ calls: [], error: "" });
   const automaticMeetingState = useRef(null);
-  automaticMeetingState.current = { enabled: autoMeetingEnabled, detected: detectedMeetings, recording: Boolean(meetingCapture), busy: captureBusy };
+  automaticMeetingState.current = { mode: autoMeetingMode, enabled: autoMeetingEnabled, detected: detectedMeetings, recording: Boolean(meetingCapture), busy: captureBusy };
   const previousDetectionError = useRef("");
   const consumedMeetings = useRef(new Set()), captureTransition = useRef(false);
   const meetingEndNotice = useRef(null);
@@ -1648,11 +1666,14 @@ export default function App() {
     let cancelled = false;
     const receive = (state) => { if (!cancelled) setDetectedMeetings(state); };
     const unsubscribe = window.notetaker?.onMeetingDetection?.(receive);
-    try { localStorage.setItem("autoMeetingEnabled", String(autoMeetingEnabled)); }
+    try { localStorage.setItem("autoMeetingMode", autoMeetingMode); localStorage.setItem("autoMeetingEnabled", String(autoMeetingEnabled)); }
     catch (error) { setError(`Não foi possível guardar a preferência de deteção: ${error.message}`); }
-    window.notetaker?.setMeetingDetection?.(autoMeetingEnabled).then(receive).catch((error) => { if (!cancelled) setError(error.message); });
+    const configured = window.notetaker?.setAutomaticMeetingMode
+      ? window.notetaker.setAutomaticMeetingMode(autoMeetingMode)
+      : window.notetaker?.setMeetingDetection?.(autoMeetingEnabled);
+    configured?.then(receive).catch((error) => { if (!cancelled) setError(error.message); });
     return () => { cancelled = true; unsubscribe?.(); };
-  }, [autoMeetingEnabled]);
+  }, [autoMeetingMode]);
   useEffect(() => {
     const previous = previousDetectionError.current;
     previousDetectionError.current = detectedMeetings.error;
@@ -1891,18 +1912,20 @@ export default function App() {
     } catch (nextError) { setError(nextError.message); }
     finally { setGitlabBusy(false); }
   };
-  // Manual and detected starts share one lock and the existing capture lifecycle.
-  /** Cancellation is scoped to one detection; old Windows actions cannot cancel a later call. */
-  const cancelAutomaticStart = useCallback((requestId = null, userCancelled = false) => {
+  // Manual, detected and scheduled starts share one lock and the existing capture lifecycle.
+  /** Scope cancellation to one request so old Windows actions cannot cancel a later start. */
+  const cancelAutomaticStart = useCallback((requestId = null, userCancelled = false, startingScheduled = false) => {
     const pending = pendingAutomaticStart.current;
     if (!pending || (requestId && pending.requestId !== requestId)) return;
     clearTimeout(pending.timer);
     pendingAutomaticStart.current = null;
     setAutomaticStartPrompt(null);
     window.notetaker?.dismissCaptureStart?.(pending.requestId).catch((error) => console.warn(error.message));
+    if (pending.calendar && !startingScheduled) window.notetaker?.dismissScheduledMeeting?.(pending.calendar.requestId).catch((error) => console.warn(error.message));
     if (userCancelled) setNotice("Início automático da gravação cancelado.");
   }, []);
   useEffect(() => () => cancelAutomaticStart(), [cancelAutomaticStart]);
+  useEffect(() => { cancelAutomaticStart(); }, [autoMeetingMode, cancelAutomaticStart]);
   const [capturePhase, setCapturePhase] = useState("");
   // Apply confirmed recording state before background list reconciliation.
   const captureSessionSaved = (session) => {
@@ -1910,8 +1933,8 @@ export default function App() {
     dataVersions.current.sessions = (dataVersions.current.sessions || 0) + 1;
     setSessions((items) => [session, ...items.filter((item) => item.id !== session.id)].sort((a, b) => new Date(b.started_at) - new Date(a.started_at)));
   };
-  const toggleMeeting = async (detectedCall = null, fromTray = false, preparedSessionId = null, selectedOutlookId = null) => {
-    if (captureTransition.current || captureBusy || ((detectedCall || preparedSessionId) && meetingCapture)) return;
+  const toggleMeeting = async (detectedCall = null, fromTray = false, preparedSessionId = null, selectedOutlookId = null, calendar = null) => {
+    if (captureTransition.current || captureBusy || ((detectedCall || preparedSessionId || calendar) && meetingCapture)) return;
     if (!detectedCall) cancelAutomaticStart();
     captureTransition.current = true;
     setError(""); setCaptureBusy(true);
@@ -1921,7 +1944,7 @@ export default function App() {
         meetingEndNotice.current = null;
         setCaptureEndPrompt(null);
         window.notetaker?.dismissCaptureReminder?.().catch(() => console.warn("Não foi possível retirar a notificação da gravação."));
-        detectedMeetings.calls.forEach((call) => consumedMeetings.current.add(call.id));
+        detectedMeetings.calls.forEach((call) => consumedMeetings.current.add(call.sessionId));
         const completed = await meetingCapture.stop(setCapturePhase);
         captureSessionSaved(completed);
         setMeetingCapture(null);
@@ -1929,9 +1952,18 @@ export default function App() {
         if (activeEnabled) await startActiveMode();
         else window.notetaker?.setCaptureState("paused");
       } else {
+        // A scheduled occurrence needs its own native permit, not a detected call or manual click.
+        if (calendar) {
+          if (automaticMeetingState.current.mode !== "scheduled") return;
+          await window.notetaker.authorizeScheduledMeeting(calendar.requestId);
+          if (automaticMeetingState.current.mode !== "scheduled") throw new Error("O início agendado foi cancelado.");
+          const prepared = await api(`/outlook/events/${calendar.event.id}/prepare/`, { method: "POST" });
+          if (prepared.status !== "scheduled") throw new Error("Esta reunião já foi iniciada.");
+          preparedSessionId = prepared.id;
+        }
         // Resolve before stopping active listening or requesting capture permissions.
         if (detectedCall && !preparedSessionId) {
-          const stillDetected = () => automaticMeetingState.current.enabled && !automaticMeetingState.current.detected.error && automaticMeetingState.current.detected.calls.some((call) => call.id === detectedCall.id && call.confirmed !== false);
+          const stillDetected = () => automaticMeetingState.current.enabled && !automaticMeetingState.current.detected.error && automaticMeetingState.current.detected.calls.some((call) => call.sessionId === detectedCall.sessionId && call.confirmed !== false);
           if (!stillDetected()) { setAutomaticMeetingChoice(null); return; }
           const candidates = await api(`/outlook/events/automatic-candidates/?${new URLSearchParams({ platform: detectedCall.id })}`);
           if (!stillDetected()) { setAutomaticMeetingChoice(null); return; }
@@ -1948,11 +1980,16 @@ export default function App() {
             if (!stillDetected()) { setAutomaticMeetingChoice(null); return; }
           }
         }
+        // Preserve the manual click before stopping active listening consumes its activation.
+        if (activeEnabled && !detectedCall && !fromTray && !calendar && window.notetaker?.authorizeMeetingCapture) {
+          await window.notetaker.authorizeMeetingCapture();
+        }
         setAutomaticMeetingChoice(null);
         meetingStarting.current = true;
         await stopActiveMode();
-        if (detectedCall && (!automaticMeetingState.current.enabled || automaticMeetingState.current.detected.error || !automaticMeetingState.current.detected.calls.some((call) => call.id === detectedCall.id && call.confirmed !== false))) throw new Error("A chamada deixou de estar confirmada. Podes iniciar a gravação manualmente.");
-        const controller = await startCapture((nextError) => setError(nextError.message), microphoneId, Boolean(detectedCall) || fromTray || Boolean(activeEnabled && window.notetaker?.activateMeetingCapture), preparedSessionId);
+        if (calendar && automaticMeetingState.current.mode !== "scheduled") throw new Error("O início agendado foi cancelado.");
+        if (detectedCall && (!automaticMeetingState.current.enabled || automaticMeetingState.current.detected.error || !automaticMeetingState.current.detected.calls.some((call) => call.sessionId === detectedCall.sessionId && call.confirmed !== false))) throw new Error("A chamada deixou de estar confirmada. Podes iniciar a gravação manualmente.");
+        const controller = await startCapture((nextError) => setError(nextError.message), microphoneId, Boolean(detectedCall) || Boolean(calendar) || fromTray || Boolean(activeEnabled && window.notetaker?.activateMeetingCapture), preparedSessionId);
         // Tray/button starts remain manual even if a call happens to be present.
         meetingEndNotice.current = { capture: controller, automatic: Boolean(detectedCall), lastNotifiedAt: 0 };
         setMeetingCapture(controller);
@@ -1962,12 +1999,14 @@ export default function App() {
         if (detectedCall) {
           setNotice(`Reunião iniciada automaticamente: ${preparedSessionId ? controller.session.title : detectedCall.name}.`);
         }
+        if (calendar) setNotice(`Reunião iniciada à hora marcada: ${controller.session.title}.`);
       }
     } catch (nextError) {
       setError(nextError.message);
       meetingStarting.current = false;
       if (activeEnabled && !meetingCapture) await startActiveMode();
     } finally {
+      if (calendar) window.notetaker?.dismissScheduledMeeting?.(calendar.requestId).catch((error) => console.warn(error.message));
       meetingStarting.current = false;
       captureTransition.current = false;
       setCaptureBusy(false);
@@ -1976,6 +2015,24 @@ export default function App() {
   };
   // A stable subscription reads the latest handlers/state without stale closures.
   automaticStartHandler.current = toggleMeeting;
+  // Calendar offers use the same cancellable countdown and capture lock as detected calls.
+  useEffect(() => window.notetaker?.onScheduledMeeting?.((calendar) => {
+    const dismiss = () => window.notetaker?.dismissScheduledMeeting?.(calendar.requestId).catch((error) => console.warn(error.message));
+    const current = automaticMeetingState.current;
+    if (current.mode !== "scheduled" || current.recording || current.busy || captureTransition.current || pendingAutomaticStart.current) { dismiss(); return; }
+    const requestId = `calendar:${calendar.requestId}`;
+    const scheduled = { requestId, calendar, call: { name: calendar.event.title }, timer: null };
+    pendingAutomaticStart.current = scheduled;
+    setAutomaticStartPrompt(scheduled);
+    window.notetaker?.notify({ title: "Reunião agendada — a iniciar...", body: `${calendar.event.title}. Podes cancelar o início automático da gravação.`, target: { kind: "capture-start", request_id: requestId } }).catch((error) => setError(error.message));
+    scheduled.timer = setTimeout(() => {
+      if (pendingAutomaticStart.current !== scheduled) return;
+      cancelAutomaticStart(requestId, false, true);
+      const latest = automaticMeetingState.current;
+      if (latest.mode !== "scheduled" || latest.recording || latest.busy || captureTransition.current) { dismiss(); return; }
+      automaticStartHandler.current?.(null, false, null, null, calendar);
+    }, 10_000);
+  }), [cancelAutomaticStart]);
   trayState.current = { recording: Boolean(meetingCapture), listeningEnabled: activeEnabled, busy: captureBusy };
   trayCommandHandler.current = async (action) => {
     try {
@@ -1993,16 +2050,17 @@ export default function App() {
   }, [meetingCapture, activeEnabled, captureBusy]);
   useEffect(() => {
     const pending = pendingAutomaticStart.current;
-    if (pending && (!autoMeetingEnabled || detectedMeetings.error || meetingCapture || !detectedMeetings.calls.some((call) => call.id === pending.call.id && call.confirmed !== false))) cancelAutomaticStart();
+    if (pending && !pending.calendar && (!autoMeetingEnabled || detectedMeetings.error || meetingCapture || !detectedMeetings.calls.some((call) => call.sessionId === pending.call.sessionId && call.confirmed !== false))) cancelAutomaticStart();
     if (!autoMeetingEnabled || detectedMeetings.error) return;
-    const present = new Set(detectedMeetings.calls.map((call) => call.id));
+    // Cancellation consumes one detected session, never the entire Teams/Webex client.
+    const present = new Set(detectedMeetings.calls.map((call) => call.sessionId));
     for (const id of consumedMeetings.current) { if (!present.has(id)) consumedMeetings.current.delete(id); }
     if (meetingCapture) {
       present.forEach((id) => consumedMeetings.current.add(id));
       return;
     }
     if (captureBusy || captureTransition.current || pendingAutomaticStart.current) return;
-    const next = detectedMeetings.calls.find((call) => call.confirmed !== false && !consumedMeetings.current.has(call.id));
+    const next = detectedMeetings.calls.find((call) => call.confirmed !== false && !consumedMeetings.current.has(call.sessionId));
     if (!next) return;
     // Consume before awaiting: errors and manual stops must not cause restart loops.
     present.forEach((id) => consumedMeetings.current.add(id));
@@ -2016,12 +2074,12 @@ export default function App() {
       if (pendingAutomaticStart.current !== scheduled) return;
       const current = automaticMeetingState.current;
       cancelAutomaticStart(requestId);
-      if (!current.enabled || current.detected.error || current.recording || current.busy || captureTransition.current || !current.detected.calls.some((call) => call.id === next.id && call.confirmed !== false)) return;
+      if (!current.enabled || current.detected.error || current.recording || current.busy || captureTransition.current || !current.detected.calls.some((call) => call.sessionId === next.sessionId && call.confirmed !== false)) return;
       automaticStartHandler.current?.(next);
     }, 10_000);
   }, [autoMeetingEnabled, detectedMeetings, meetingCapture, captureBusy, cancelAutomaticStart]);
   useEffect(() => {
-    if (automaticMeetingChoice && (!autoMeetingEnabled || detectedMeetings.error || meetingCapture || !detectedMeetings.calls.some((call) => call.id === automaticMeetingChoice.call.id))) setAutomaticMeetingChoice(null);
+    if (automaticMeetingChoice && (!autoMeetingEnabled || detectedMeetings.error || meetingCapture || !detectedMeetings.calls.some((call) => call.sessionId === automaticMeetingChoice.call.sessionId))) setAutomaticMeetingChoice(null);
   }, [automaticMeetingChoice, autoMeetingEnabled, detectedMeetings, meetingCapture]);
   // Native actions are tied to a session, and rechecked against the latest state.
   meetingEndAction.current = async (action) => {
@@ -2225,8 +2283,8 @@ export default function App() {
     </div></aside><section className={`content ${view === "Hoje" ? "today-page" : ""}`}>{!(view === "Reuniões" && meetingDetailOpen) && <header><div className="header-title"><p className="eyebrow">LOCAL · PRIVADO</p><h1>{view}</h1></div><div className="header-question"><AIQuestionBar onOpenSource={openSource} panelContainer={aiQuestionPanel}/></div><div className="header-actions"><div className="daily-summary-button"><ActionButton onClick={() => generateDaily(localDateValue())} disabled={Boolean(dailyJob)}>{dailyJob && <Spinner/>}Resumo do dia</ActionButton><DailySummaryPicker summaries={dailySummaries.slice(0, 5)} date={dailyDate} onDateChange={setDailyDate} busy={Boolean(dailyJob)} onGenerate={generateSelectedDaily}/></div><ActionButton className={`capture ${meetingCapture ? "active" : ""}`} onClick={() => toggleMeeting()} disabled={captureBusy}>{captureBusy && <Spinner/>}{capturePhase || (meetingCapture ? "Terminar reunião" : "Iniciar reunião")}</ActionButton></div></header>}
     <div ref={aiQuestionPanel} hidden={view === "Reuniões" && meetingDetailOpen}/>
     {capturePhase && <div className="notice" role="status">{capturePhase}</div>}
-    {automaticStartPrompt && <div className="notice capture-end-prompt" role="status"><span>Reunião detetada — a iniciar... · {automaticStartPrompt.call.name}</span><ActionButton type="button" onClick={() => cancelAutomaticStart(automaticStartPrompt.requestId, true)}>Cancelar gravação</ActionButton></div>}
-    {automaticMeetingChoice && <div className="notice capture-end-prompt" role="status"><label>Existem várias reuniões Outlook possíveis. Qual estás a iniciar?<Select aria-label="Reunião Outlook para a gravação automática" value={automaticMeetingChoice.selectedId} disabled={captureBusy} onChange={(event) => setAutomaticMeetingChoice((current) => current && ({ ...current, selectedId: event.target.value }))}>{automaticMeetingChoice.events.map((event) => <option key={event.id} value={event.id}>{event.title} · {formatDateTime(event.starts_at)}</option>)}</Select></label><ActionButton type="button" disabled={captureBusy || !autoMeetingEnabled || Boolean(detectedMeetings.error) || !detectedMeetings.calls.some((call) => call.id === automaticMeetingChoice.call.id)} onClick={() => toggleMeeting(automaticMeetingChoice.call, false, null, automaticMeetingChoice.selectedId)}>Iniciar nesta reunião</ActionButton><ActionButton type="button" disabled={captureBusy} onClick={() => setAutomaticMeetingChoice(null)}>Cancelar</ActionButton></div>}
+    {automaticStartPrompt && <div className="notice capture-end-prompt" role="status"><span>{automaticStartPrompt.calendar ? "Reunião agendada" : "Reunião detetada"} — a iniciar... · {automaticStartPrompt.call.name}</span><ActionButton type="button" onClick={() => cancelAutomaticStart(automaticStartPrompt.requestId, true)}>Cancelar gravação</ActionButton></div>}
+    {automaticMeetingChoice && <div className="notice capture-end-prompt" role="status"><label>Existem várias reuniões Outlook possíveis. Qual estás a iniciar?<Select aria-label="Reunião Outlook para a gravação automática" value={automaticMeetingChoice.selectedId} disabled={captureBusy} onChange={(event) => setAutomaticMeetingChoice((current) => current && ({ ...current, selectedId: event.target.value }))}>{automaticMeetingChoice.events.map((event) => <option key={event.id} value={event.id}>{event.title} · {formatDateTime(event.starts_at)}</option>)}</Select></label><ActionButton type="button" disabled={captureBusy || !autoMeetingEnabled || Boolean(detectedMeetings.error) || !detectedMeetings.calls.some((call) => call.sessionId === automaticMeetingChoice.call.sessionId)} onClick={() => toggleMeeting(automaticMeetingChoice.call, false, null, automaticMeetingChoice.selectedId)}>Iniciar nesta reunião</ActionButton><ActionButton type="button" disabled={captureBusy} onClick={() => setAutomaticMeetingChoice(null)}>Cancelar</ActionButton></div>}
     {captureEndPrompt !== null && <div className="notice capture-end-prompt" role="alert">
       <span>A chamada terminou. Queres parar a gravação?</span>
       <ActionButton disabled={captureBusy} onClick={() => meetingEndAction.current?.({ meeting_id: captureEndPrompt, action: "stop" })}>Sim</ActionButton>
@@ -2241,5 +2299,5 @@ export default function App() {
       try { const saved = await api(`/notes/${contentDetail.id}/`, { method: "PATCH", body: JSON.stringify(changes) }); setContentDetail(saved); noteSaved(saved); refresh(["notes"]).catch((error) => setError(error.message)); }
       catch (nextError) { setError(nextError.message); }
     }}/><ActionButton onClick={() => setContentDetail(null)}>Fechar</ActionButton></article>}{chatAnswer && <article className="card answer"><h3>Resposta</h3><p>{chatAnswer.answer}</p>{chatAnswer.warning && <small>{chatAnswer.warning}</small>}<ReferenceInfo label="Fontes da resposta">{chatAnswer.sources?.length ? <span className="answer-sources">{chatAnswer.sources.map((source) => <ActionButton key={source.id} onClick={() => openSource(source)}><span>{source.meeting_title} · {source.speaker}</span><small>{source.text}</small></ActionButton>)}</span> : <span className="reference-text">Sem evidência suficiente.</span>}</ReferenceInfo></article>}{searchLoading && <p role="status">A pesquisar…</p>}{visibleResults && <div className="card-list search-results">{visibleResults.sources?.length ? visibleResults.sources.map((source) => <ActionButton className="card search-result" key={source.id} onClick={() => openSource(source)}><div className="search-result-meta"><span>{{segment: "Transcrição", summary: "Resumo", note: "Nota", task: "Tarefa", session: "Reunião"}[source.kind]}</span><span>{source.title || source.meeting_title}</span></div><p>{source.text}</p></ActionButton>) : <div className="empty">Não foram encontrados resultados locais.</div>}{visibleResults.has_more && <ActionButton type="button" className="secondary-action" onClick={loadMoreSearch} disabled={loadingMore} aria-busy={loadingMore}>{loadingMore && <Spinner/>}{loadingMore ? "A carregar…" : "Ver mais"}</ActionButton>}</div>}</>} {view === "Definições" && <Settings ai={ai} onOpenAISetup={() => setAISetupOpen(true)} microphoneId={microphoneId} setMicrophoneId={setMicrophoneId}
-  keepDisplayAwake={keepDisplayAwake} setKeepDisplayAwake={setKeepDisplayAwake} autoMeetingEnabled={autoMeetingEnabled} setAutoMeetingEnabled={setAutoMeetingEnabled} onError={setError}/>} {view === "Definições" && <><OutlookSettings onError={setError}/><GitLabSettings onError={setError} refresh={refresh}/></>} {view === "Logs" && <ListeningLogs logs={logs}/>}</section></main>;
+  keepDisplayAwake={keepDisplayAwake} setKeepDisplayAwake={setKeepDisplayAwake} autoMeetingMode={autoMeetingMode} setAutoMeetingMode={setAutoMeetingMode} onError={setError}/>} {view === "Definições" && <><OutlookSettings onError={setError}/><GitLabSettings onError={setError} refresh={refresh}/></>} {view === "Logs" && <ListeningLogs logs={logs}/>}</section></main>;
 }
