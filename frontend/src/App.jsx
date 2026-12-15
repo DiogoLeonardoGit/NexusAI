@@ -1599,9 +1599,11 @@ function Settings({ ai, onOpenAISetup, microphoneId, setMicrophoneId, keepDispla
       {compatibility && <small role={compatibility.error ? "alert" : "status"}>{compatibility.text}</small>}
     </div>
     <div><label>Modelo de transcrição</label><strong>Faster Whisper Medium · PT/EN</strong></div>
+    <div className="settings-meeting-fields wide">
     <div><label>Microfone</label><Select value={microphoneId} onChange={(event) => setMicrophoneId(event.target.value)}><option value="">Predefinido do Windows</option>{devices.map((device) => <option value={device.deviceId} key={device.deviceId}>{device.label || "Microfone"}</option>)}</Select></div>
     <div><label>Iniciar reunião automáticamente</label><Select aria-label="Iniciar reunião automáticamente" value={autoMeetingMode} onChange={(event) => setAutoMeetingMode(event.target.value)}><option value="off">Desligado</option><option value="scheduled">À hora marcada no calendário, mesmo sem entrar na chamada</option><option value="detected">Apenas quando detetada uma chamada Teams/Webex</option></Select></div>
     <div><label>Idioma pré-definido</label><Select aria-label="Idioma pré-definido" value={defaultLanguage} onChange={(event) => { setDefaultLanguage(event.target.value); setSavedMessage(""); }}><option value="pt">Português</option><option value="en">English</option></Select></div>
+    </div>
     <div className="settings-limits wide"><label>Retenção máxima (dias)<input type="number" min="1" max="7" value={retentionDays} onChange={(event) => setRetentionDays(event.target.value)}/></label><label>Limite de áudio (GB)<input type="number" min="1" value={maxGb} onChange={(event) => setMaxGb(event.target.value)}/></label><label>Janela dos logs (horas)<input type="number" min="1" value={logHours} onChange={(event) => setLogHours(event.target.value)}/></label></div>
     <div className="wide"><label>Glossário de nomes, empresas e siglas</label><textarea value={glossary} onChange={(event) => setGlossary(event.target.value)} placeholder="Nomes e termos específicos das tuas reuniões"/></div>
     <label className="toggle"><input type="checkbox" checked={launchAtLogin} onChange={(event) => setLaunchAtLogin(event.target.checked)}/> Iniciar com o Windows</label><label className="toggle">

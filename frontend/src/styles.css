@@ -282,6 +282,8 @@ button.search-result:hover { border-color: var(--nexus-blue); }
 .settings-grid input, .settings-grid select, .settings-grid textarea, .notes textarea { padding: var(--field-padding); border: 1px solid #303949; border-radius: 8px; color: #e8edf4; background: #0f141c; }
 .settings-grid textarea { min-height: var(--field-height); resize: vertical; }
 .settings-grid .wide { grid-column: 1 / -1; }
+.settings-grid .settings-meeting-fields { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 28px; }
+.settings-meeting-fields > div, .settings-meeting-fields .custom-select { min-width: 0; }
 .settings-grid .settings-limits { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
 .settings-limits label { display: grid; gap: 5px; }
 .settings-limits input { width: 100%; min-width: 0; }
@@ -930,7 +932,7 @@ button:has(.spinner:not(.button-pending)) > .button-pending { display: none; }
 .ai-model-field > strong, .ai-model-field > small { overflow-wrap: anywhere; }
 .ai-compatibility-check { justify-self: start; max-width: 100%; }
 @media (max-width: 700px) {
-  .settings-grid, .settings-grid .settings-limits { grid-template-columns: minmax(0, 1fr); }
+  .settings-grid, .settings-grid .settings-limits, .settings-grid .settings-meeting-fields { grid-template-columns: minmax(0, 1fr); }
 }
 .ai-model-actions button { display: grid; place-items: center; width: 28px; height: 28px; padding: 4px; border: 0; border-radius: 6px; background: transparent; color: #aab6c6; }
 .ai-model-actions button:hover:not(:disabled) { color: var(--nexus-cyan); background: #253041; }
