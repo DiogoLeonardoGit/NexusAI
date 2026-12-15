@@ -90,6 +90,9 @@ def event_details(value):
     """Accept only the small read-only Graph metadata contract, never HTML or tokens."""
     if not isinstance(value, dict):
         raise ValidationError("Detalhes Outlook inválidos.")
+    ical_uid = value.get("ical_uid", "")
+    if not isinstance(ical_uid, str) or len(ical_uid) > 1024:
+        raise ValidationError("Identificador iCalendar inválido.")
     response = value.get("response", "none")
     responses = {"none", "organizer", "tentativelyAccepted", "accepted", "declined", "notResponded"}
     if not isinstance(response, str) or response not in responses:
@@ -113,7 +116,7 @@ def event_details(value):
         except DjangoValidationError:
             raise ValidationError("Ligação da reunião inválida.")
     location, join_url = meeting_location(location, join_url)
-    return {"response": response, "organizer": person(value.get("organizer", {})), "attendees": [person(item) for item in people], "location": location, "join_url": join_url}
+    return {"ical_uid": ical_uid, "response": response, "organizer": person(value.get("organizer", {})), "attendees": [person(item) for item in people], "location": location, "join_url": join_url}
 
 
 def require_schema():
@@ -173,6 +176,49 @@ def save_configuration(data):
     return current
 
 
+def replaced_event(account_id, item, snapshot):
+    """Reuse only a uniquely identified occurrence whose old ID left the snapshot."""
+    # Never take notes from another account or an event still present in Outlook.
+    candidates = OutlookEvent.objects.select_for_update().filter(account_id=account_id).exclude(
+        remote_id__in=[entry["remote_id"] for entry in snapshot],
+    )
+    details = item["details"]
+    uid = details["ical_uid"]
+    if uid:
+        if sum(entry["details"]["ical_uid"] == uid for entry in snapshot) != 1:
+            return None
+        matches = list(candidates.filter(details__ical_uid=uid)[:2])
+        if matches:
+            return matches[0] if len(matches) == 1 else None
+
+    # Older caches have no UID: only bridge a pending-to-accepted transition
+    # with a unique, exact schedule/title/organizer match, never a conflicting UID.
+    organizer = details["organizer"]["email"].strip().casefold()
+    if details["response"] != "accepted" or not organizer:
+        return None
+    fields = ("title", "starts_at", "ends_at", "all_day")
+    incoming_matches = [
+        entry for entry in snapshot
+        if all(entry[field] == item[field] for field in fields)
+        and entry["details"]["organizer"]["email"].strip().casefold() == organizer
+    ]
+    if len(incoming_matches) != 1:
+        return None
+    matches = []
+    for candidate in candidates.filter(**{field: item[field] for field in fields}):
+        previous = candidate.details
+        if previous.get("ical_uid") or previous.get("response") not in {"none", "notResponded", "tentativelyAccepted"}:
+            continue
+        if previous.get("organizer", {}).get("email", "").strip().casefold() != organizer:
+            continue
+        if previous.get("join_url") and details["join_url"] and previous["join_url"] != details["join_url"]:
+            continue
+        matches.append(candidate)
+        if len(matches) > 1:
+            return None
+    return matches[0] if matches else None
+
+
 @transaction.atomic
 def sync_events(data):
     """Apply only fully fetched snapshots; missing occurrences become cancelled, never deleted."""
@@ -200,6 +246,7 @@ def sync_events(data):
         series, _ = OutlookSeries.objects.update_or_create(account_id=config["account_id"], remote_id=item["remote_id"], defaults=defaults)
         series_by_id[item["remote_id"]] = series
     seen = set()
+    snapshot = []
     for item in events:
         if not isinstance(item, dict):
             raise ValidationError("Evento inválido.")
@@ -218,10 +265,22 @@ def sync_events(data):
         if series_id is not None and (not isinstance(series_id, str) or series_id not in series_by_id):
             raise ValidationError("A série da ocorrência não foi consultada.")
         details = event_details(item.get("details", {}))
-        event, created = OutlookEvent.objects.get_or_create(
-            account_id=config["account_id"], remote_id=remote_id,
-            defaults={"title": title, "starts_at": starts_at, "ends_at": ends_at},
-        )
+        snapshot.append({**item, "starts_at": starts_at, "ends_at": ends_at, "details": details})
+    for item in snapshot:
+        remote_id, title = item["remote_id"], item["title"]
+        starts_at, ends_at, details = item["starts_at"], item["ends_at"], item["details"]
+        series_id = item.get("series_id")
+        event = OutlookEvent.objects.select_for_update().filter(account_id=config["account_id"], remote_id=remote_id).first()
+        if event is None:
+            event = replaced_event(config["account_id"], item, snapshot)
+        created = event is None
+        if created:
+            event = OutlookEvent(account_id=config["account_id"], remote_id=remote_id, title=title, starts_at=starts_at, ends_at=ends_at)
+        else:
+            # Keep the local event/session IDs, personal notes and reminder settings.
+            event.remote_id = remote_id
+            if not details["ical_uid"]:
+                details["ical_uid"] = event.details.get("ical_uid", "")
         old_title = event.title
         rescheduled = not created and (event.starts_at != starts_at or event.cancelled != item["cancelled"] or event.all_day != item["all_day"])
         if rescheduled:

@@ -201,7 +201,7 @@ function setupOutlook({ app, ipcMain, safeStorage, shell, Notification, getWindo
       controller.signal.throwIfAborted();
       const events = [];
       let url = new URL("https://graph.microsoft.com/v1.0/me/calendarView");
-      url.search = new URLSearchParams({ startDateTime: dates.start, endDateTime: dates.end, "$top": "500", "$select": "id,subject,start,end,isAllDay,isCancelled,type,seriesMasterId,responseStatus,organizer,attendees,location,locations,onlineMeeting,onlineMeetingUrl" }).toString();
+      url.search = new URLSearchParams({ startDateTime: dates.start, endDateTime: dates.end, "$top": "500", "$select": "id,iCalUId,subject,start,end,isAllDay,isCancelled,type,seriesMasterId,responseStatus,organizer,attendees,location,locations,onlineMeeting,onlineMeetingUrl" }).toString();
       const pages = new Set();
       while (url) {
         if (pages.has(String(url)) || pages.size >= 1000) throw new Error("A resposta do calendário excedeu o limite de páginas.");
@@ -223,9 +223,10 @@ function setupOutlook({ app, ipcMain, safeStorage, shell, Notification, getWindo
           if (!joinUrl) joinUrl = [item.location, ...(item.locations || [])].map((location) => location?.locationUri).find((link) => /^https:\/\/[^/]*(?:teams\.microsoft\.com|teams\.live\.com|webex\.com)\//i.test(link || "")) || "";
           try { const link = new URL(joinUrl); if (link.protocol !== "https:" || link.username || link.password || joinUrl.length > 2048) joinUrl = ""; }
           catch { joinUrl = ""; }
+          // Retain the invitation identity so a replacement Graph ID can reuse local notes.
           events.push({ remote_id: item.id, title: (item.subject || "Reunião sem título").slice(0, 240), starts_at: utc(item.start), ends_at: utc(item.end), all_day: item.isAllDay === true, cancelled: item.isCancelled === true,
             series_id: item.seriesMasterId || (item.type === "seriesMaster" ? item.id : null),
-            details: { response: item.responseStatus?.response || "none", organizer: person(item.organizer), attendees: (item.attendees || []).map(person), location: locations, join_url: joinUrl } });
+            details: { ical_uid: item.iCalUId || "", response: item.responseStatus?.response || "none", organizer: person(item.organizer), attendees: (item.attendees || []).map(person), location: locations, join_url: joinUrl } });
         }
         if (events.length > 20000) throw new Error("O calendário excedeu o limite de eventos por sincronização.");
         url = result["@odata.nextLink"] || null;

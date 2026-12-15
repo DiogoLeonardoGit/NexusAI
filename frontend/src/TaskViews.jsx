@@ -44,6 +44,7 @@ export function initialViews(sections) {
 /** Match explicit view criteria; column status takes precedence over the quick filter. */
 export function matchesView(task, view, views = []) {
   if (view.members) return view.members.some((member) => matchesView(task, member, views));
+  if (view.repositoryIds && !view.repositoryIds.includes(task.gitlab_repository_id ?? null)) return false;
   if (Object.hasOwn(view, "repositoryId") && (task.gitlab_repository_id ?? null) !== view.repositoryId) return false;
   if (view.status === "done" && task.status !== "done") return false;
   if (view.status === "open" && ["done", "cancelled"].includes(task.status)) return false;
@@ -51,7 +52,7 @@ export function matchesView(task, view, views = []) {
   if ((view.include || []).some((id) => !task.tags?.includes(id))) return false;
   if ((view.exclude || []).some((id) => task.tags?.includes(id))) return false;
   if (view.kind === "label" && !task.tags?.includes(view.tag)) return false;
-  if (view.kind === "unassigned" && views.some((item) => (item.members || [item]).some((member) => member.repositoryId === view.repositoryId && member.kind === "label" && task.tags?.includes(member.tag)))) return false;
+  if (view.kind === "unassigned" && views.some((item) => (item.members || [item]).some((member) => member.repositoryId === (view.repositoryIds ? task.gitlab_repository_id ?? null : view.repositoryId) && member.kind === "label" && task.tags?.includes(member.tag)))) return false;
   return true;
 }
 
@@ -138,14 +139,27 @@ export function groupTaskViewsByLabel(views, tags) {
   return result;
 }
 
-/** Keep common quick filters and expose repository-specific custom criteria with their scope. */
+/** Merge equivalent custom filters while retaining their configured source scope. */
 export function combinedTaskFilters(preferences, repositories, selectedIds) {
   const sources = [...repositories.filter((item) => selectedIds == null || selectedIds.includes(item.id)), ...(selectedIds == null || selectedIds.includes(LOCAL_SOURCE_ID) ? [{ id: null, name: "Locais" }] : [])];
-  const filters = sources.flatMap((repository) => (
-    preferences.forRepository(repository.id).filters || DEFAULT_FILTERS
-  ).filter((item) => !DEFAULT_FILTERS.some((original) => JSON.stringify(original) === JSON.stringify(item))).map((item) => ({
-    ...item, id: `${repository.id}:${item.id}`, repositoryId: repository.id, name: `${repository.name} · ${item.name}`,
-  })));
+  const groups = new Map();
+  for (const repository of sources) {
+    for (const item of preferences.forRepository(repository.id).filters || DEFAULT_FILTERS) {
+      if (DEFAULT_FILTERS.some((original) => JSON.stringify(original) === JSON.stringify(item))) continue;
+      // Tag order and omitted default criteria do not change filter semantics.
+      const key = JSON.stringify([item.name, item.status || "all", item.owner || "all", item.kind || "status",
+        item.kind === "label" ? item.tag : null, [...new Set(item.include || [])].sort((a, b) => a - b), [...new Set(item.exclude || [])].sort((a, b) => a - b)]);
+      if (!groups.has(key)) groups.set(key, { name: item.name, filters: [] });
+      groups.get(key).filters.push({ ...item, id: `${repository.id}:${item.id}`, repositoryId: repository.id, name: `${repository.name} · ${item.name}` });
+    }
+  }
+  const filters = [...groups].map(([key, group]) => {
+    // Keep common criteria at the top level so column status overrides still work.
+    if (group.filters.length === 1) return group.filters[0];
+    const filter = { ...group.filters[0], id: `filter-group:${key}`, name: group.name, repositoryIds: [...new Set(group.filters.map((item) => item.repositoryId))] };
+    delete filter.repositoryId;
+    return filter;
+  });
   return [...DEFAULT_FILTERS, ...filters];
 }
 
